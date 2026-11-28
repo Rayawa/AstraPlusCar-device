@@ -5,6 +5,8 @@
 
 AstraPlusCar 是一台以 **Orange Pi AI Pro（Ascend 平台）** 为主控的智能小车。设备端用一套 Python 统一主程序驱动麦轮底盘、Astra+ 相机与 Slamtec 雷达，并运行 Ascend 离线模型完成标识识别、巡线与目标跟踪；手机端用 HarmonyOS 应用通过局域网 HTTP 遥控小车、观看实时画面并把截图存入私有图库。
 
+2026-10-29：新增手机自然语言语义解析接口。模型只生成受限动作计划，手机核对确认后通过原有控制 API 执行；本地停车通道和失联看门狗保持。模型默认未配置，配置项、追问与确认流程及 HTTP 契约见 [自然语言语音控制](docs/VOICE_SEMANTICS.md)。本次仅进行编译与离线验证，不更新实车服务。
+
 | 项目 | 内容 |
 | --- | --- |
 | 设备端入口 | `python3 main.py --mode manual`（另可选 `cmd` / `easy` / `phone` / `voice`） |

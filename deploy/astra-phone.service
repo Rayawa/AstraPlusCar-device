@@ -8,6 +8,7 @@ StartLimitBurst=5
 Type=simple
 User=root
 WorkingDirectory=/home/HwHiAiUser/E2E-Samples-ziyan/src/E2E-Sample/Car/python
+EnvironmentFile=-/etc/astra-phone-voice.env
 ExecStart=/bin/bash /home/HwHiAiUser/E2E-Samples-ziyan/src/E2E-Sample/Car/python/start_phone.sh
 Restart=on-failure
 RestartSec=3

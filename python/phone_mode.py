@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from camera_preview import PreviewHandler, PreviewService, preview_status
 from motion_control import Command
+from voice_semantics import VoiceError, VoiceSemantics
 
 
 class PhoneError(Exception):
@@ -162,7 +163,7 @@ class PhoneHandler(PreviewHandler):
         self.wfile.write(body)
 
     def _error(self, exc):
-        if isinstance(exc, PhoneError):
+        if isinstance(exc, (PhoneError, VoiceError)):
             self._json(exc.status, {'ok': False, 'code': exc.code, 'message': exc.message})
         else:
             self._json(503, {'ok': False, 'code': 'service_unavailable', 'message': str(exc)})
@@ -221,7 +222,8 @@ class PhoneHandler(PreviewHandler):
                   '/api/v1/control/renew': 'renew',
                   '/api/v1/control/stop': 'stop',
                   '/api/v1/control/speed': 'speed',
-                  '/api/v1/camera/captures': 'capture'}
+                  '/api/v1/camera/captures': 'capture',
+                  '/api/v1/voice/parse': 'voice'}
         kind = routes.get(self.path)
         if kind is None:
             self._json(404, {'ok': False, 'code': 'unknown_route', 'message': 'Unknown route'})
@@ -233,7 +235,9 @@ class PhoneHandler(PreviewHandler):
             data = json.loads(self.rfile.read(size)) if size else {}
             if not isinstance(data, dict):
                 raise PhoneError(400, 'invalid_body', 'Expected JSON object')
-            if kind == 'session':
+            if kind == 'voice':
+                result = self.server.voice.parse(data)
+            elif kind == 'session':
                 result = self.server.control.open_session()
             elif kind == 'capture':
                 path, _ = self.server.snapshots.request().result(timeout=5)
@@ -256,3 +260,4 @@ class PhoneService(PreviewService):
         self.server.lidar = lidar
         self.server.control = control
         self.server.capture_dir = Path(snapshots.directory)
+        self.server.voice = VoiceSemantics()

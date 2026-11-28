@@ -5,6 +5,7 @@ from threading import Event, Thread
 import json
 import time
 import unittest
+from unittest.mock import patch
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
@@ -134,7 +135,41 @@ class PhoneHttpIntegrationTest(unittest.TestCase):
                 self.assertIsInstance(controller.actions[-1], Advance)
                 self.assertEqual(controller.actions[-1].speed, 60)
                 request('/api/v1/control/renew', {'sessionId': session, 'commandId': 'move-1'})
-                request('/api/v1/control/stop', {'sessionId': session})
+                parsing, release_parse = Event(), Event()
+                replies, failures = [], []
+
+                def blocked_parse(data):
+                    parsing.set()
+                    if not release_parse.wait(2):
+                        raise RuntimeError('test parser was not released')
+                    return {'requestId': data['requestId'], 'status': 'ready', 'question': '',
+                            'commands': [{'kind': 'move', 'key': 'w', 'value': 2000, 'label': '前进 2 秒'}]}
+
+                def parse_request():
+                    try:
+                        replies.append(json.loads(request('/api/v1/voice/parse',
+                            {'requestId': 'voice-contract', 'text': '向前挪两秒', 'context': '', 'currentSpeed': 60})))
+                    except Exception as exc:
+                        failures.append(exc)
+
+                with patch.object(service.server.voice, 'parse', side_effect=blocked_parse):
+                    parser_thread = Thread(target=parse_request, daemon=True)
+                    parser_thread.start()
+                    try:
+                        self.assertTrue(parsing.wait(1))
+                        request('/api/v1/control/stop', {'sessionId': session})
+                        self.assertIsInstance(controller.actions[-1], Stop,
+                                              'a blocked model request cannot block HTTP stop or the main loop')
+                        actions_after_stop = len(controller.actions)
+                    finally:
+                        release_parse.set()
+                        parser_thread.join(3)
+                    self.assertFalse(parser_thread.is_alive())
+                    self.assertEqual(failures, [])
+                    self.assertTrue(replies[0]['ok'])
+                    self.assertEqual(replies[0]['requestId'], 'voice-contract')
+                    self.assertEqual(len(controller.actions), actions_after_stop,
+                                     'a late ready plan returns data without actuating the vehicle')
                 self.assertIsInstance(controller.actions[-1], Stop)
             finally:
                 stopping.set()

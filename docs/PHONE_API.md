@@ -1,5 +1,7 @@
 # Phone mode API v1
 
+Natural-language voice planning is available through `POST /api/v1/voice/parse`; it only returns a validated plan and never actuates hardware. Configuration, request/response models, clarification, confirmation and error codes are documented in [VOICE_SEMANTICS.md](VOICE_SEMANTICS.md).
+
 `main.py --mode phone` starts the unified control loop with camera, lidar and HTTP enabled. On 2026-09-30 the unified program was deployed to `/home/HwHiAiUser/E2E-Samples-ziyan/src/E2E-Sample/Car/python`, alongside the other `--mode` choices. The HTTP listener binds port 8080 on all interfaces by default. Phone and SSH manual are mutually exclusive; only one program may hold the chassis. `start_phone.sh` loads the device environment and starts this same entry point.
 
 The phone and device must share a WLAN. The 2026-09-30 integration used `http://192.168.8.204:8080` on the same WLAN as the phone and computer; this is the App default. The older vehicle hotspot address was `192.168.149.1`. Confirm the actual address on the vehicle before use. Keep this unauthenticated API on a trusted LAN; do not forward port 8080 to other networks.
