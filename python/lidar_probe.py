@@ -31,6 +31,39 @@ class ScanPoint:
     quality: int
 
 
+@dataclass(frozen=True)
+class ScanSweep:
+    points: tuple
+    started_at: float
+    stamp: float
+
+
+class SweepAssembler:
+    """Publish complete revolutions independently of the one-second UI summary."""
+    def __init__(self):
+        self.points = []
+        self.started_at = None
+        self.previous = None
+
+    def add(self, point, stamp):
+        sweep = None
+        if self.previous is not None and self.previous - point.angle_degrees > 180:
+            if self.started_at is not None and len(self.points) >= 30:
+                span = self.points[-1].angle_degrees - self.points[0].angle_degrees
+                if span >= 300 and 0 < stamp - self.started_at <= 0.7:
+                    sweep = ScanSweep(tuple(self.points), self.started_at, stamp)
+            self.points = []
+            self.started_at = stamp
+        if self.started_at is not None:
+            self.points.append(point)
+            # A stream that never wraps cannot grow without bound.
+            if stamp - self.started_at > 0.7 or len(self.points) > 20000:
+                self.points = []
+                self.started_at = None
+        self.previous = point.angle_degrees
+        return sweep
+
+
 def parse_scan_point(line):
     match = POINT_PATTERN.search(line)
     if not match:
@@ -67,7 +100,7 @@ def check_lidar_ready(sdk_path=DEFAULT_SDK, port=DEFAULT_PORT):
 
 
 def collect_scan(sdk_path=DEFAULT_SDK, port=DEFAULT_PORT, baudrate=115200, seconds=8,
-                 stop_event=None, report=None):
+                 stop_event=None, report=None, scan_report=None):
     """Read continuously when seconds=None; publish distance windows each second."""
     check_lidar_ready(sdk_path, port)
     command = ['stdbuf', '-oL', str(sdk_path), '--channel', '--serial', str(port), str(baudrate)]
@@ -81,6 +114,7 @@ def collect_scan(sdk_path=DEFAULT_SDK, port=DEFAULT_PORT, baudrate=115200, secon
     last_point = started
     deadline = started + seconds if seconds is not None else float('inf')
     window = []
+    assembler = SweepAssembler() if scan_report else None
     try:
         while time.monotonic() < deadline and not (stop_event and stop_event.is_set()):
             now = time.monotonic()
@@ -123,6 +157,10 @@ def collect_scan(sdk_path=DEFAULT_SDK, port=DEFAULT_PORT, baudrate=115200, secon
                 if point is None:
                     continue
                 last_point = time.monotonic()
+                if assembler is not None:
+                    sweep = assembler.add(point, last_point)
+                    if sweep is not None and summary['health'] == 'OK':
+                        scan_report(sweep)
                 window.append(point)
                 summary['points'] += 1
                 nearest = summary['nearest_mm']
@@ -156,6 +194,7 @@ class LidarService:
         self.ready = Event()
         self.lock = Lock()
         self.latest = None
+        self.latest_scan = None
         self.updated_at = None
         self.thread = Thread(target=self.run, name='lidar-scan', daemon=True)
 
@@ -186,9 +225,20 @@ class LidarService:
                               nearest_mm=None, **{name: None for name in SECTORS})
         return result
 
+    def publish_scan(self, scan):
+        with self.lock:
+            self.latest_scan = scan
+
+    def scan(self):
+        with self.lock:
+            scan = self.latest_scan
+        if self.error is None and scan is not None and 0 <= time.monotonic() - scan.started_at <= 0.6:
+            return scan
+        return None
+
     def run(self):
         try:
-            collect_scan(self.sdk, self.port, self.baudrate, None, self.stopping, self.publish)
+            collect_scan(self.sdk, self.port, self.baudrate, None, self.stopping, self.publish, self.publish_scan)
         except Exception as exc:
             self.error = exc
             self.report(f'Lidar failed: {exc}')

@@ -11,6 +11,7 @@ import tty
 import termios
 import signal
 import time
+from chassis_guard import ChassisGuard
 import logging as log
 from argparse import ArgumentParser
 from multiprocessing import Process, Queue
@@ -90,7 +91,28 @@ class Controller():
     #     self.send_to_device(state)
     def __init__(self):
         self.chassis = mecanum.MecanumChassis()  # Initialize MecanumChassis
-       # self.board = rrc.Board()
+        self.motion_guard = ChassisGuard(self.chassis.set_velocity, log.error, timeout=0.75)
+
+    @property
+    def motion_fault(self):
+        return self.motion_guard.fault
+
+    @property
+    def motion_fault_reason(self):
+        return self.motion_guard.fault_reason
+
+    def clear_motion_fault(self):
+        self.motion_guard.clear_fault()
+
+    def start_motion_watchdog(self):
+        self.motion_guard.start()
+
+    def heartbeat(self):
+        self.motion_guard.heartbeat()
+
+    def close_motion_watchdog(self):
+        self.motion_guard.close()
+
     # 执行动作序列
     # def execute(self, action):
     #     speed, direction, angular_rate = action.generate_speed_setting()
@@ -119,7 +141,7 @@ class Controller():
                  self.board.pwm_servo_set_position(speed, positions)
             else:
                 speed, direction, angular_rate = action.generate_speed_setting()
-                self.chassis.set_velocity(speed, direction, angular_rate)
+                self.motion_guard.write(speed, direction, angular_rate)
     #     with self._lock:
     #         # 从序列化文件更新当前控制器的相关参数
     #         self._update()

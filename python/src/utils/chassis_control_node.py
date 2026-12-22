@@ -36,7 +36,7 @@ class EncoderMotorController:
 
             except Exception as e:
                 th = None
-                print(e)
+                raise OSError("Motor driver I2C write failed") from e
 
 # 麦轮子底盘速度处理(mecanum chassis speed precessing)
 class MecanumChassis:
@@ -63,8 +63,7 @@ class MecanumChassis:
         return speed / (math.pi * self.wheel_diameter) * self.pulse_per_cycle * 0.01  # pulse/10ms
 
     def reset_motors(self):
-        for i in range(1, 5):
-            self.motor_controller.set_speed(i, 0)
+        self.motor_controller.set_speed([0, 0, 0, 0])
         self.velocity = 0
         self.direction = 0
         self.angular_rate = 0
@@ -81,6 +80,8 @@ class MecanumChassis:
         :param fake:
         :return:
         """
+        if not all(math.isfinite(value) for value in (velocity, direction, angular_rate)):
+            raise ValueError("Invalid chassis velocity")
         velocity = -velocity
         angular_rate = -angular_rate
         
@@ -92,7 +93,10 @@ class MecanumChassis:
         v2 = vy + vx - vp
         v3 = vy - vx - vp
         v4 = vy + vx + vp
-        v_s = [int(self.speed_covert(v)) for v in [-v1, v4, v2, -v3]]
+        pulses = [self.speed_covert(v) for v in (-v1, v4, v2, -v3)]
+        # Preserve the mecanum velocity ratios while remaining in the signed-byte wire range.
+        scale = min(1.0, 127.0 / max(127.0, *(abs(pulse) for pulse in pulses)))
+        v_s = [int(pulse * scale) for pulse in pulses]
         if fake:
             return v_s
 

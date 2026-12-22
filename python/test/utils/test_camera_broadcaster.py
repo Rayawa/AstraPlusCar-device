@@ -85,6 +85,8 @@ class CameraBroadcasterTest(unittest.TestCase):
         spec.loader.exec_module(module)
         module.Value = lambda kind, value, **kwargs: types.SimpleNamespace(value=value)
         module.Event = threading.Event
+        module.Lock = threading.Lock
+        module._context = types.SimpleNamespace(Condition=threading.Condition)
         module.shared_memory = types.SimpleNamespace(SharedMemory=FakeSharedMemory)
         self.CameraBroadcaster = module.CameraBroadcaster
 
@@ -127,6 +129,34 @@ class CameraBroadcasterTest(unittest.TestCase):
         self.assertTrue(camera.ready.wait(timeout=1))
         image = np.ndarray((2, 2, 3), dtype=np.uint8, buffer=camera.frame.buf)
         self.assertTrue(np.all(image == 92))
+
+    def test_secondary_usb_camera_publishes_without_opening_astra(self):
+        jpeg = b'\xff\xd8data\xff\xd9'
+        usb = types.ModuleType('usb_camera')
+
+        def frames(stop, device, width, height, fps):
+            self.assertEqual(device, '/dev/mock-usb')
+            yield jpeg, '2×2'
+            while not stop():
+                time.sleep(0.01)
+
+        usb.usb_frames = frames
+        with patch.dict(sys.modules, {'usb_camera': usb}):
+            camera = self.CameraBroadcaster({'height': 2, 'width': 2, 'fps': 30,
+                                             'usb_device': '/dev/mock-usb', 'jpeg_only': True})
+            thread = threading.Thread(target=camera.run)
+            thread.start()
+            try:
+                self.assertTrue(camera.ready.wait(timeout=1))
+                saved, stamp = camera.read_jpeg()
+                self.assertEqual(saved, jpeg)
+                self.assertGreater(stamp, 0)
+                self.assertFalse(FakePipeline.instances)
+            finally:
+                camera.stop_sign.value = True
+                thread.join(timeout=1)
+                camera.close()
+            self.assertFalse(thread.is_alive())
 
     def test_publication_during_freshness_check_does_not_reject_live_frame(self):
         camera = self.CameraBroadcaster({'height': 2, 'width': 2, 'fps': 30})

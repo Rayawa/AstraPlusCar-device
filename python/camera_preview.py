@@ -195,15 +195,18 @@ class PreviewHandler(BaseHTTPRequestHandler):
         if self.path != '/stream.mjpg':
             self.send_error(404)
             return
+        self.send_stream(self.server.stream, route.query)
+
+    def send_stream(self, stream, query):
         # Rate-limit each receiver independently, always selecting the newest
         # frame after waiting. The shared camera and full-resolution captures
         # keep their original cadence.
         try:
-            values = parse_qs(route.query, keep_blank_values=True).get('fps', [])
-            fps = int(values[0]) if len(values) == 1 else self.server.stream.fps
+            values = parse_qs(query, keep_blank_values=True).get('fps', [])
+            fps = int(values[0]) if len(values) == 1 else stream.fps
             if len(values) > 1 or (values and not 1 <= fps <= 30):
                 raise ValueError('fps out of range')
-            limits = parse_qs(route.query, keep_blank_values=True).get('frames', [])
+            limits = parse_qs(query, keep_blank_values=True).get('frames', [])
             limit = int(limits[0]) if len(limits) == 1 else 0
             if len(limits) > 1 or (limits and not 1 <= limit <= 30):
                 raise ValueError('frames out of range')
@@ -230,8 +233,7 @@ class PreviewHandler(BaseHTTPRequestHandler):
         next_send = time.monotonic()
         try:
             while True:
-                with self.server.stream.condition:
-                    stream = self.server.stream
+                with stream.condition:
                     stream.condition.wait_for(lambda: stream.stopping,
                                               timeout=max(0, next_send - time.monotonic()))
                     stream.condition.wait_for(

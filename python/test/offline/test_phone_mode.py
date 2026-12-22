@@ -112,7 +112,8 @@ class PhoneHttpTest(unittest.TestCase):
         handler.server = SimpleNamespace(
             control=SimpleNamespace(status=lambda: {'bootId': 'test', 'speed': 40},
                                     submit=Mock(return_value={'accepted': True, 'speed': 40})),
-            stream=object(), lidar=object(), snapshots=Mock())
+            stream=object(), lidar=object(), snapshots=Mock(), dual_camera=False)
+        handler.server.camera_streams = {'astra': handler.server.stream, 'orange_pi': None}
         return handler
 
     def test_status_and_control_routes_match_contract(self):
@@ -141,10 +142,10 @@ class PhoneHttpTest(unittest.TestCase):
 
     def test_stream_rate_query_reaches_preview_transport(self):
         handler = self.handler('/api/v1/camera/stream.mjpg?fps=15')
-        with patch('camera_preview.PreviewHandler.do_GET') as preview:
+        with patch('phone_mode.preview_status', return_value={'camera': {'status': 'live'}}), \
+                patch('camera_preview.PreviewHandler.send_stream') as preview:
             handler.do_GET()
-        preview.assert_called_once_with()
-        self.assertEqual(handler.path, '/stream.mjpg?fps=15')
+        preview.assert_called_once_with(handler.server.stream, 'fps=15')
 
 
 if __name__ == '__main__':

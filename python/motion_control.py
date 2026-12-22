@@ -69,9 +69,12 @@ class MotionArbiter:
         self.scene_enabled = True
         self.sequence = deque()
         self.sequence_deadline = None
+        self.motion_filter = None
+        self.last_drive = None
 
     def stop(self):
         self.active_motion = self.deadline = self.owner = None
+        self.last_drive = None
         self.sequence.clear()
         self.sequence_deadline = None
         self.ctrl.execute(Stop())
@@ -113,18 +116,34 @@ class MotionArbiter:
                 self._move(self.active_motion)
         elif key == 'z':
             self.active_motion = None
-            self.ctrl.execute(SpinAntiClockwise(speed=self.TURN_SPEED))
+            if not self._drive(SpinAntiClockwise(speed=self.TURN_SPEED)):
+                return False
             self.deadline = now + self.TURN_DURATION
         else:
             self.active_motion = key
-            self._move(key)
+            if not self._move(key):
+                return False
             self.deadline = None
         if command.source == 'voice':
             self.deadline = now + self.voice_seconds
         return False
 
+    def _drive(self, action):
+        speed, _, angular = action.generate_speed_setting()
+        moving = bool(speed or angular)
+        if moving and self.motion_filter is not None and not self.motion_filter(action):
+            self.stop()
+            return False
+        self.ctrl.execute(action)
+        self.last_drive = action if moving else None
+        return True
+
+    def check_motion(self):
+        if self.last_drive is not None and self.motion_filter is not None and not self.motion_filter(self.last_drive):
+            self.stop()
+
     def _move(self, key):
-        self.ctrl.execute(Stop() if self.speed == 0 else self.MOTION_ACTIONS[key](speed=self.speed))
+        return self._drive(Stop() if self.speed == 0 else self.MOTION_ACTIONS[key](speed=self.speed))
 
     def set_speed(self, speed):
         """Apply an absolute phone speed through the sole chassis writer."""
@@ -146,6 +165,7 @@ class MotionArbiter:
         self.tick()
 
     def tick(self):
+        self.check_motion()
         now = self.clock()
         if self.deadline is not None and now >= self.deadline:
             self.stop()

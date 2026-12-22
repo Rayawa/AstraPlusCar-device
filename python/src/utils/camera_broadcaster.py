@@ -19,6 +19,7 @@ class CameraBroadcaster:
         self.width = camera_info.get('width', 640)
         self.fps = camera_info.get('fps', 30)
         self.jpeg_only = camera_info.get('jpeg_only', False)
+        self.usb_device = camera_info.get('usb_device')
         self.jpeg_length = Value('i', 0, lock=False)
         self.stop_sign = Value(c_bool, False)
         self.frame_lock = Lock()
@@ -34,6 +35,20 @@ class CameraBroadcaster:
         sender = None
         exposure_priority = None
         try:
+            if self.usb_device:
+                from usb_camera import usb_frames
+
+                sender = np.ndarray((self.height * self.width * 3,), dtype=np.uint8,
+                                    buffer=self.frame.buf)
+                frames = usb_frames(lambda: self.stop_sign.value, self.usb_device,
+                                    self.width, self.height, self.fps)
+                try:
+                    for jpeg, _ in frames:
+                        self.publish_jpeg(sender, jpeg)
+                finally:
+                    frames.close()
+                return
+
             # Import in the child so startup failures reach the failed event.
             from astra_camera import frame_to_bgr_image, open_color_pipeline
             if self.jpeg_only:
@@ -56,16 +71,7 @@ class CameraBroadcaster:
                 frames = pipeline.wait_for_frames(200)
                 color_frame = frames.get_color_frame() if frames is not None else None
                 if self.jpeg_only and color_frame is not None:
-                    jpeg = frame_to_jpeg(color_frame)
-                    if not jpeg or len(jpeg) > sender.size:
-                        raise ValueError('Camera JPEG does not fit shared memory')
-                    with self.frame_condition:
-                        sender[:len(jpeg)] = np.frombuffer(jpeg, dtype=np.uint8)
-                        self.jpeg_length.value = len(jpeg)
-                        last_frame = time.monotonic()
-                        self.last_frame_time.value = last_frame
-                        self.frame_condition.notify_all()
-                    self.ready.set()
+                    last_frame = self.publish_jpeg(sender, frame_to_jpeg(color_frame))
                     continue
                 image = frame_to_bgr_image(color_frame) if color_frame is not None else None
                 if image is None:
@@ -84,7 +90,7 @@ class CameraBroadcaster:
                 self.ready.set()
         except Exception:
             self.failed.set()
-            log.exception('Astra+ color capture failed')
+            log.exception('Camera color capture failed')
         finally:
             self.ready.clear()
             if pipeline is not None:
@@ -99,6 +105,18 @@ class CameraBroadcaster:
                         log.exception('Failed to restore color exposure priority')
             del sender
             self.frame.close()
+
+    def publish_jpeg(self, sender, jpeg):
+        if not jpeg or len(jpeg) > sender.size:
+            raise ValueError('Camera JPEG does not fit shared memory')
+        with self.frame_condition:
+            sender[:len(jpeg)] = np.frombuffer(jpeg, dtype=np.uint8)
+            self.jpeg_length.value = len(jpeg)
+            stamp = time.monotonic()
+            self.last_frame_time.value = stamp
+            self.frame_condition.notify_all()
+        self.ready.set()
+        return stamp
 
     def camera_info(self):
         return dict(height=self.height, width=self.width, fps=self.fps,

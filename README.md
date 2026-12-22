@@ -89,6 +89,7 @@ On `Ctrl+C`, `SIGTERM`, `SIGHUP`, or input disconnection, the main program **sto
 | Lane following: LF | Enter `LF` in `cmd` | Automatic AI lane following | `weights/lfnet.om` (provide separately) |
 | Target tracking: Tracking | Enter `Tracking` in `cmd` | Automatic AI target tracking | `weights/tracking.om` (provide separately) |
 | Mobile remote control | `--mode phone` | HarmonyOS app | Phone on the same WLAN |
+| Map navigation and patrol | `--mode phone` | Select an app destination or start patrol | Hardware-free simulation available. Vehicle map, lidar and chassis calibration are pending, along with a patrol detector model. |
 | Voice driving | `--mode voice` or `--voice` | Short Chinese phrases | Vosk + microphone + Chinese model |
 | Captures | Keyboard `p`, spoken “拍照” (take photo), web, or phone | Save the latest full frame | Camera |
 | Lidar distance monitoring | `--lidar` / `--radar`; automatic in `phone` | Read-only web or API display | Slamtec lidar |
@@ -139,7 +140,9 @@ Model status: `yolo.om` is provided, with loading and photo inference validated 
 Key design points:
 
 - **Camera**: Captures at 1280×720 @ 30 FPS and publishes raw MJPEG into a shared latest-frame slot. Driving preview uses half-size decoding to produce 640×360 JPEG at quality 75, reducing wireless bandwidth; captures still decode full 720p.
+- **Dual cameras:** Astra Plus and the separate USB camera expose independent streams, states and captures. The app selects a feed with `source`. Physical dual-camera integration is pending.
 - **Control safety**: Motion commands carry a session (`sessionId`), increasing sequence (`seq`), and unique command ID. While an action is held, the app renews about every 150 ms. **After more than 600 ms without renewal, the vehicle stops and invalidates the session.** An old session cannot resume motion after stopping, and duplicate commands do not execute twice.
+- **Automatic tasks:** Navigation and patrol share task endpoints and an independent 1200 ms renewal deadline. `--mode phone --simulate` runs the production API and planner on a computer using simulated hardware.
 - **Watchdog**: If the app receives no new video frame for over 2 seconds, it stops control and disconnects. In the foreground, it reconnects automatically with backoff and never replays old actions.
 
 See [docs/PHONE_API.md](docs/PHONE_API.md) for the full API contract and section 4.9 for arguments and troubleshooting.
@@ -161,7 +164,7 @@ Lidar updates its scan summary once per second, reporting the closest distance o
 | `sector_180_mm` | 180° (rear) |
 | `sector_270_mm` | 270° (left) |
 
-All distances are in millimeters. Data is marked `stale` after 2.5 seconds without updates, and distances are `null` without valid, fresh data. **Lidar only monitors distance; automatic obstacle avoidance is unavailable.** The mobile interface shows left/front/right.
+All distances are in millimeters. Data is marked `stale` after 2.5 seconds without updates, and distances are `null` without valid, fresh data. The mobile interface shows left/front/right. Automatic tasks also use complete scans for localization and obstacle replanning. Synthetic-scan and simulation checks have passed, with field behavior and safety parameters pending vehicle validation.
 
 ### 2.7 Voice control (optional)
 

@@ -18,15 +18,19 @@ def parse_args(argv=None):
     from lidar_probe import DEFAULT_PORT, DEFAULT_SDK
     parser = ArgumentParser()
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument('--mode', choices=['cmd', 'voice', 'manual', 'easy', 'phone'])
-    for mode in ('manual', 'cmd', 'easy', 'phone'):
+    modes.add_argument('--mode', choices=['cmd', 'voice', 'manual', 'easy', 'phone', 'scan'])
+    for mode in ('manual', 'cmd', 'easy', 'phone', 'scan'):
         modes.add_argument('--' + mode, dest='mode', action='store_const', const=mode)
     parser.add_argument('--camera', action='store_true', help='enable browser live preview')
     parser.add_argument('--voice', action='store_true', help='enable background speech commands')
     parser.add_argument('--lidar', '--radar', action='store_true', help='enable lidar status and distances')
     parser.add_argument('--camera-port', type=int, default=8765)
     parser.add_argument('--phone-port', type=int, default=8080)
+    parser.add_argument('--simulate', action='store_true', help='run phone mode with simulated hardware on loopback')
+    parser.add_argument('--navigation-config', default=os.environ.get('ASTRA_NAVIGATION_CONFIG'),
+                        help='optional calibrated navigation configuration for phone mode')
     parser.add_argument('--capture-dir', default='capture')
+    parser.add_argument('--usb-device', help='V4L2 device for the secondary phone or scan camera')
     parser.add_argument('--voice-model', help='directory containing an offline Vosk model')
     parser.add_argument('--voice-device', help='optional ALSA microphone device name')
     parser.add_argument('--voice-move-seconds', type=float, default=1.0)
@@ -35,7 +39,9 @@ def parse_args(argv=None):
     parser.add_argument('--lidar-baudrate', type=int, default=115200)
     args = parser.parse_args(argv)
     args.mode = args.mode or 'manual'
-    if args.mode == 'phone':
+    if args.simulate and args.mode != 'phone':
+        parser.error('--simulate requires --mode=phone')
+    if args.mode in ('phone', 'scan'):
         args.camera, args.lidar = True, True
     if args.mode == 'voice':
         args.mode, args.voice = 'manual', True
@@ -103,7 +109,12 @@ def run_scene(name, memory_name, camera_info, queue):
 
 
 def run(args):
+    if args.simulate:
+        from phone_simulation import run_simulation
+        run_simulation(args)
+        return
     check_features(args)
+    phone_mode = args.mode in ('phone', 'scan')
     from camera_tasks import SnapshotWriter
     from motion_control import Command, CommandInbox, MotionArbiter
     from src.actions import Stop
@@ -147,8 +158,12 @@ def run(args):
         # Phone driving needs a 30 Hz feed without the cost of 1080p JPEGs.
         # Keep the AI/manual camera configuration unchanged.
         camera_info = dict(CAMERA_INFO)
-        if args.mode == 'phone':
+        if phone_mode:
             camera_info.update(width=1280, height=720, fps=30, jpeg_only=True)
+        if args.mode == 'scan':
+            from usb_camera import DEFAULT_WEBCAM
+
+            camera_info.update(width=640, height=360, usb_device=args.usb_device or DEFAULT_WEBCAM)
         camera = CameraBroadcaster(camera_info)
         cleanup.callback(camera.close)
         camera_process = context.Process(target=camera.run, name='camera-capture')
@@ -160,11 +175,41 @@ def run(args):
         cleanup.callback(close_camera)
         camera_process.start()
         if not camera.wait_until_ready(camera_process):
-            raise RuntimeError('Astra+ did not deliver a color frame; check the camera log')
+            raise RuntimeError('Camera did not deliver a color frame; check the camera log')
         snapshots = SnapshotWriter(camera, args.capture_dir, log.info)
         cleanup.callback(snapshots.close)
         snapshots.start()
-        if args.camera and args.mode != 'phone':
+        secondary = None
+        if args.mode == 'phone':
+            from usb_camera import DEFAULT_WEBCAM
+            usb_device = args.usb_device or DEFAULT_WEBCAM
+            if Path(usb_device).exists():
+                try:
+                    with ExitStack() as usb_cleanup:
+                        usb_camera = CameraBroadcaster(dict(width=640, height=360, fps=30,
+                                                           jpeg_only=True, usb_device=usb_device))
+                        usb_cleanup.callback(usb_camera.close)
+                        usb_process = context.Process(target=usb_camera.run, name='usb-camera-capture')
+
+                        def close_usb_camera():
+                            usb_camera.stop_sign.value = True
+                            stop_process(usb_process, graceful=True)
+
+                        usb_cleanup.callback(close_usb_camera)
+                        usb_process.start()
+                        if usb_camera.wait_until_ready(usb_process):
+                            usb_snapshots = SnapshotWriter(usb_camera, args.capture_dir, log.info)
+                            usb_cleanup.callback(usb_snapshots.close)
+                            usb_snapshots.start()
+                            secondary = (usb_camera, usb_snapshots)
+                            cleanup.enter_context(usb_cleanup.pop_all())
+                        else:
+                            log.warning('Secondary USB camera did not deliver frames: %s', usb_device)
+                except Exception:
+                    log.exception('Secondary USB camera unavailable; Astra Plus remains active')
+            else:
+                log.warning('Secondary USB camera not found: %s', usb_device)
+        if args.camera and not phone_mode:
             from camera_preview import PreviewService
             preview = PreviewService(camera, snapshots, args.camera_port)
             cleanup.callback(preview.close)
@@ -182,7 +227,7 @@ def run(args):
             cleanup.callback(lidar.close)
             lidar.start()
             services.append(lidar)
-            if args.camera and args.mode != 'phone':
+            if args.camera and not phone_mode:
                 preview.set_lidar(lidar)
 
         # Only this process opens the chassis, after optional services are ready.
@@ -192,10 +237,25 @@ def run(args):
         cleanup.callback(safe_stop)  # LIFO: stop motors before waiting for any worker.
         safe_stop()
         arbiter = MotionArbiter(ctrl, snapshots.request, args.voice_move_seconds)
-        if args.mode == 'phone':
+        if phone_mode:
             from phone_mode import PhoneControl, PhoneService
-            phone = PhoneControl(inbox)
-            preview = PhoneService(camera, snapshots, lidar, phone, args.phone_port)
+            navigator = None
+            if args.mode == 'phone':
+                from live_navigation import live_navigator
+                try:
+                    with ExitStack() as navigation_cleanup:
+                        navigator = live_navigator(args.navigation_config, lidar, camera,
+                                                   navigation_cleanup, log.info)
+                        cleanup.enter_context(navigation_cleanup.pop_all())
+                except Exception:
+                    log.exception('Navigation unavailable; manual phone control remains available')
+            if navigator is not None and getattr(navigator, "motion_clear", None) is not None:
+                arbiter.motion_filter = navigator.manual_motion_safe
+            phone = PhoneControl(inbox, navigator)
+            preview = PhoneService(camera, snapshots, lidar, phone, args.phone_port,
+                                   secondary=secondary, dual_camera=args.mode == 'phone')
+            if args.mode == 'scan':
+                preview.stream.jpeg_scale = 1
             cleanup.callback(preview.close)
             preview.start()
             services.append(preview.stream)
@@ -224,6 +284,11 @@ def run(args):
 
         if args.mode == 'easy':
             start_scene('Helper')
+        if phone_mode and hasattr(ctrl, "start_motion_watchdog"):
+            if hasattr(ctrl, "heartbeat"):
+                ctrl.heartbeat()
+            ctrl.start_motion_watchdog()
+            cleanup.callback(ctrl.close_motion_watchdog)
         log.info(f'Ready: mode={args.mode}, camera={args.camera}, voice={args.voice}, lidar={args.lidar}')
         while True:
             camera.check_fresh()
@@ -240,8 +305,12 @@ def run(args):
                 if autonomous and args.mode == 'easy':
                     raise RuntimeError('Helper scene exited')
                 log.info('Scene exited' + ('; chassis stopped' if autonomous else '; human control active'))
-            if args.mode == 'phone':
+            if phone_mode:
+                if hasattr(ctrl, "heartbeat"):
+                    ctrl.heartbeat()
                 phone.tick(arbiter)
+                if hasattr(ctrl, "heartbeat"):
+                    ctrl.heartbeat()
                 time.sleep(0.02)
             elif args.mode == 'cmd':
                 if select.select([sys.stdin], [], [], 0.02)[0]:
@@ -270,7 +339,8 @@ def run(args):
                     inbox.put(Command(key))
             quitting = False
             for command in inbox.drain():
-                quitting = arbiter.handle(command) or quitting
+                quitting = (phone.handle_external(command, arbiter) if phone_mode else
+                            arbiter.handle(command)) or quitting
             if quitting:
                 break
             # A human motion/stop command takes over an AI scene until explicitly restarted.

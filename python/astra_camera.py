@@ -1,4 +1,4 @@
-"""Color-only Astra+ capture through Orbbec SDK v1, without chassis imports."""
+"""Astra+ capture through Orbbec SDK v1, without chassis imports."""
 
 from pathlib import Path
 
@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 
-def open_color_pipeline(width, height, fps):
+def open_color_pipeline(width, height, fps, *, aligned_depth=False):
     usb_devices = Path('/sys/bus/usb/devices')
     if usb_devices.is_dir():
         found = False
@@ -38,6 +38,13 @@ def open_color_pipeline(width, height, fps):
 
     config = Config()
     config.enable_stream(profile)
+    if aligned_depth:
+        from pyorbbecsdk import OBAlignMode
+
+        depth_profiles = pipeline.get_stream_profile_list(OBSensorType.DEPTH_SENSOR)
+        depth_profile = depth_profiles.get_video_stream_profile(640, 480, OBFormat.Y16, fps)
+        config.enable_stream(depth_profile)
+        config.set_align_mode(OBAlignMode.SW_MODE)
     try:
         pipeline.start(config)
     except Exception:
