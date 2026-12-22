@@ -75,6 +75,19 @@ class VoiceSemanticsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             strict_json('{"value":NaN}')
 
+    def test_named_place_semantic_plans(self):
+        plan = ready({'kind': 'navigate', 'key': 'glass_room', 'value': 0},
+                     {'kind': 'capture', 'key': '', 'value': 0},
+                     {'kind': 'navigate', 'key': 'home', 'value': 0})
+        with patch('voice_semantics.build_opener') as opener:
+            opener.return_value.open.return_value = self.response(plan)
+            self.request.update(text='到玻璃隔间里拍张照片，然后回平常停着的地方')
+            result = self.service.parse(self.request)
+            self.assertEqual([c['label'] for c in result['commands']], ['前往玻璃房', '截图', '回家'])
+        for key in ('unknown', '1.98,5.66'):
+            with self.assertRaises(ValueError):
+                validate_plan(ready({'kind': 'navigate', 'key': key, 'value': 0}))
+
     def test_provider_errors_and_truncated_output_are_sanitized(self):
         for error in [URLError('test-secret'), TimeoutError('test-secret'),
                       HTTPError(self.service.url, 401, 'test-secret', {}, None)]:
@@ -121,7 +134,7 @@ class VoiceSemanticsTest(unittest.TestCase):
             finally:
                 self.service.slots.release()
                 self.service.slots.release()
-            for text in ['前进一米', '向右转90度', '绕半圈', '开到门口', '一直往前走']:
+            for text in ['前进一米', '向右转90度', '绕半圈', '一直往前走']:
                 result = self.service.parse({**self.request, 'text': text})
                 self.assertEqual(result['status'], 'clarify')
                 self.assertEqual(result['commands'], [])

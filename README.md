@@ -5,9 +5,15 @@ English | [简体中文](README_zh.md)
 
 AstraPlusCar is a smart vehicle controlled by an **Orange Pi AI Pro (Ascend platform)**. A unified Python program drives its mecanum chassis, Astra+ camera, and Slamtec lidar, using Ascend offline models for sign recognition, lane following, and target tracking. A HarmonyOS mobile app controls the vehicle over LAN HTTP, displays live video, and saves captures in a private gallery.
 
+2026-12-23: Added named-place voice navigation and a distinct voice-navigation lease. Map navigation remains active on the vehicle across WLAN outages, while voice navigation and patrol use a 1.2 s lease. The phone and vehicle share six named places; see section 2.8.
+
+2026-12-22: Added persistent indoor map navigation with lidar localization, obstacle escape and calibrated lidar masks; patrol detection, chassis and power guards, dual cameras, a hardware-free HTTP simulation and RGB-D scanning.
+
+2026-10-29: Added the mobile natural-language semantic parsing endpoint. The model returns only a bounded action plan; after phone-side confirmation, the existing control APIs execute it. The local stop path and control-loss watchdog remain. The model is unconfigured by default; see [Natural-language voice control](docs/VOICE_SEMANTICS.md).
+
 | Item | Details |
 | --- | --- |
-| Device entry point | `python3 main.py --mode manual` (also supports `cmd` / `easy` / `phone` / `voice`) |
+| Device entry point | `python3 main.py --mode manual` (also supports `cmd` / `easy` / `phone` / `voice` / `scan`) |
 | Mobile connection URL | `http://<小车地址>:8080` (`http://192.168.8.204:8080` during physical-vehicle integration on 2026-09-30) |
 | Vehicle deployment directory | `/home/HwHiAiUser/E2E-Samples-ziyan/src/E2E-Sample/Car/python` |
 | Hardware platform | Orange Pi AI Pro / Ascend CANN / Python 3.9 / Linux |
@@ -90,6 +96,8 @@ On `Ctrl+C`, `SIGTERM`, `SIGHUP`, or input disconnection, the main program **sto
 | Target tracking: Tracking | Enter `Tracking` in `cmd` | Automatic AI target tracking | `weights/tracking.om` (provide separately) |
 | Mobile remote control | `--mode phone` | HarmonyOS app | Phone on the same WLAN |
 | Map navigation and patrol | `--mode phone` | Select an app destination or start patrol | Hardware-free simulation available. Vehicle map, lidar and chassis calibration are pending, along with a patrol detector model. |
+| Named-place voice navigation | Voice mode on the app, using `/api/v1/voice/parse` when needed | Commands such as “去门口拍照” or “回家” | Shared place catalog, current map, optional semantic model |
+| RGB-D room scan | `--mode scan` + `rgbd_scan.py` | Record paired color/depth frames | Astra+ RGB-D and Q8/USB camera |
 | Voice driving | `--mode voice` or `--voice` | Short Chinese phrases | Vosk + microphone + Chinese model |
 | Captures | Keyboard `p`, spoken “拍照” (take photo), web, or phone | Save the latest full frame | Camera |
 | Lidar distance monitoring | `--lidar` / `--radar`; automatic in `phone` | Read-only web or API display | Slamtec lidar |
@@ -142,7 +150,8 @@ Key design points:
 - **Camera**: Captures at 1280×720 @ 30 FPS and publishes raw MJPEG into a shared latest-frame slot. Driving preview uses half-size decoding to produce 640×360 JPEG at quality 75, reducing wireless bandwidth; captures still decode full 720p.
 - **Dual cameras:** Astra Plus and the separate USB camera expose independent streams, states and captures. The app selects a feed with `source`. Physical dual-camera integration is pending.
 - **Control safety**: Motion commands carry a session (`sessionId`), increasing sequence (`seq`), and unique command ID. While an action is held, the app renews about every 150 ms. **After more than 600 ms without renewal, the vehicle stops and invalidates the session.** An old session cannot resume motion after stopping, and duplicate commands do not execute twice.
-- **Automatic tasks:** Navigation and patrol share task endpoints and an independent 1200 ms renewal deadline. `--mode phone --simulate` runs the production API and planner on a computer using simulated hardware.
+- **Automatic tasks:** Map navigation is persistent on the vehicle across WLAN outages; the app renews every 600 ms to update speed. Voice navigation and patrol use a 1.2 s lease, while manual control keeps 600 ms. `--mode phone --simulate` runs the production API and planner on a computer using simulated hardware.
+- **Map and camera status:** Status reports `map` pose, obstacles and localization quality, `autonomy`, `detection`, `voiceNavigationLease`, `modelReady` and independent camera readiness. Manual and automatic motion remain mutually exclusive.
 - **Watchdog**: If the app receives no new video frame for over 2 seconds, it stops control and disconnects. In the foreground, it reconnects automatically with backoff and never replays old actions.
 
 See [docs/PHONE_API.md](docs/PHONE_API.md) for the full API contract and section 4.9 for arguments and troubleshooting.
@@ -171,6 +180,27 @@ All distances are in millimeters. Data is marked `stale` after 2.5 seconds witho
 Vosk's offline Chinese model recognizes short phrases and maps them to keys: forward/backward/turn left/turn right/rotate left/rotate right/strafe left/strafe right/speed up/slow down/U-turn/take photo/stop/exit. Voice motion stops automatically after 1 second by default; adjust with `--voice-move-seconds` (greater than 0, at most 5 seconds). Keyboard motion cancels a previous voice action.
 
 Earlier checks found no system-recognized microphone/sound card or usable Chinese model. **Voice driving still requires dependencies and acceptance testing.** Without hardware, `python3 voice_control.py 前进` checks text mapping only.
+
+### 2.8 Indoor navigation, localization and named-place voice navigation
+
+`--mode phone` starts Astra Plus, the optional second USB camera and lidar, publishes the bundled map `python/maps/704sdi-final-v1.json`, and exposes map navigation, patrol and voice-plan HTTP endpoints. Coordinates are metres, east/north, with yaw in radians (0 east, counterclockwise positive). Unknown map cells are blocked. The shared activity polygon from `python/maps/room_activity.json` limits eligible vehicle-centre goals; its outline, free space and the occupancy map still require field verification.
+
+Map navigation persists on the vehicle across WLAN outages and app backgrounding. The app renews about every 600 ms to update speed; speed zero pauses the route and a later renewal can resume it. Terminal states are `arrived`, `failed` and `stopped`; manual and automatic motion are mutually exclusive. A forced stop increments `controlEpoch`, invalidates sessions and queued commands, and a repeated `stopId` returns the original acknowledgement. Status reports `map.pose`/`obstacles`/`localizationQuality`, `autonomy` (goal, path, local path, phase, target speed and revisions), `detection`, `modelReady`, per-camera readiness and `voiceNavigationLease`. See [Phone API](docs/PHONE_API.md) for requests, configuration and field-test records.
+
+Localization uses lidar scan matching against the room map: range features and free-space rays, near-range down-weighting, calibrated mounting echoes, anti-teleport filtering, independent global reacquisition and short-lived tracking only after consistent matches. Live navigation keeps verified anchors, slows while bridging a scan match and waits when localization is stale. Planning uses clearance-weighted 2-D A* and an SE(2) rectangular-footprint lattice. Obstacles observed by lidar persist under occlusion and clear after unobstructed observations; repeated hits trigger local obstacles and replanning. Escape actions share the same interlock, target speed and cooldown. Chassis speed limits, braking distance, low-battery limits/stops and the host motion watchdog are configured in `deploy/navigation-*.example.json`; use `ASTRA_NAVIGATION_CONFIG` or `--navigation-config`. The occupancy map remains `fieldValidated: false`; real mounting, free space, braking and long-distance tracking still require acceptance.
+
+Patrol sends `kind: "patrol"`, starts armed, renews about every 400 ms and expires after 1.2 s without renewal. Its detector worker reports readiness and `detection` events from the existing camera frames. Navigation and patrol remain mutually exclusive.
+
+Named-place voice navigation uses one catalog shared with the app: 玻璃房, 窗边工位, 空地, 门口, 角落 and 家, with map coordinates and aliases in `python/maps/voice_places.json` and the matching `voice_places.json` under the HarmonyOS service directory. The phone parses common phrases locally; complex sentences can be sent to `/api/v1/voice/parse`, which returns a strict, bounded plan that the phone previews and confirms. When the phone starts a navigation step it sends `voiceNavigation: true`; that operation uses a 1.2 s lease instead of the persistent map-navigation lease and must be requested again after reconnection. Renewal expiry stops the vehicle and makes the operation terminal. The app displays the voice goal, path and current speed in map mode and keeps an accepted voice task across microphone pause or mode switches; background, disconnect, Connection/Gallery, emergency stop or a new command cancels it. See [Voice semantics](docs/VOICE_SEMANTICS.md).
+
+The production service can run without vehicle hardware for client integration:
+
+```bash
+cd python
+../../.venv-rgbd/bin/python main.py --mode=phone --simulate --phone-port 18080
+```
+
+`--simulate` binds loopback, reports `simulation: true`, and uses the same HTTP routes, task state machine and planner with a simulated chassis, pose, scan and patrol events. `deploy/navigation-localization.example.json` and `deploy/navigation-field-test.example.json` provide localization-only and supervised field-test templates. For vehicle-side tests, `python3 navigation_cli.py --goal X Y --speed PERCENT` submits and reconciles a coordinate task, and `python3 static_navigation_check.py --config ... --seconds ... --output ...` records stationary localization and planning evidence without commanding the chassis.
 
 ## 3. Getting started
 
@@ -209,6 +239,8 @@ Choose one startup command below. **Before driving, lift the wheels safely off t
 | Lane following | `python3 main.py --mode cmd` | Enter `LF`; requires `weights/lfnet.om` |
 | Target tracking | `python3 main.py --mode cmd` | Enter `Tracking`; requires `weights/tracking.om` |
 | Mobile control | `python3 main.py --mode phone` | Connect the app to `http://192.168.8.204:8080`; runs in foreground; `Ctrl+C` exits |
+| RGB-D room scan | `python3 main.py --mode scan` | Uses the phone APIs while `rgbd_scan.py` records; requires Astra+ RGB-D and Q8/USB camera |
+| Simulated phone service | `python3 main.py --mode phone --simulate --phone-port 18080` | Loopback service with the production API and planner for hardware-free client testing |
 | Voice driving | `python3 main.py --mode voice --voice-model /path/to/vosk-model` | Manual mode plus background voice; requires a microphone, Vosk, and Chinese model |
 | Web video while driving | `python3 main.py --mode manual --camera` | Open browser preview through an SSH tunnel |
 | Lidar while driving | `python3 main.py --mode manual --camera --lidar` | Preview also shows lidar status; no automatic avoidance |
@@ -269,11 +301,14 @@ python3 main.py --help
 
 | Argument | Default | Usage |
 | --- | --- | --- |
-| `--mode` | `manual` | Select `manual`, `cmd`, `easy`, `phone`, or `voice` |
-| `--manual` / `--cmd` / `--easy` / `--phone` | None | Compatibility aliases for the corresponding mode; cannot combine with another main-mode argument. Examples here use `--mode` consistently |
+| `--mode` | `manual` | Select `manual`, `cmd`, `easy`, `phone`, `voice`, or `scan` |
+| `--manual` / `--cmd` / `--easy` / `--phone` / `--voice` / `--scan` | None | Compatibility aliases for the corresponding mode; cannot combine with another main-mode argument. Examples here use `--mode` consistently |
 | `--camera` | Web preview off | Enables local preview outside `phone`; the camera still captures for screenshots and AI when this is off |
 | `--camera-port` | `8765` | Non-`phone` preview port, integer 1–65535 |
 | `--phone-port` | `8080` | `phone` HTTP port, integer 1–65535 |
+| `--simulate` | Off | `phone` only; run the production HTTP service and planner with simulated hardware on loopback |
+| `--navigation-config` | `ASTRA_NAVIGATION_CONFIG` | JSON configuration for localization, chassis calibration, battery, patrol points and detector |
+| `--usb-device` | Existing Q8 V4L2 path | Secondary camera for `phone` or the scan camera for `scan` |
 | `--capture-dir` | `capture` | Main-program capture directory; relative paths resolve from the startup directory |
 | `--voice` | Off | Adds background voice; this is a feature switch, while `--mode voice` maps to `manual + --voice` |
 | `--voice-model` | Automatic discovery | Vosk model directory; see section 4.8 |
@@ -424,8 +459,8 @@ On supported cameras, phone mode disables exposure priority, retaining automatic
 
 | API | Parameters / purpose |
 | --- | --- |
-| `GET /api/v1/status` | Read mode, speed, motion state, camera, lidar, and server time |
-| `GET /api/v1/camera/frame.jpg` | Get the current JPEG without saving |
+| `GET /api/v1/status` | Read mode, speed, motion state, camera readiness, lidar, map pose/obstacles/quality, autonomy, detection, `voiceNavigationLease`, and server time |
+| `GET /api/v1/camera/frame.jpg` | Get the current JPEG without saving; optional `source` is `astra` or `orange_pi` |
 | `GET /api/v1/camera/stream.mjpg` | Get continuous MJPEG; supports per-client `?fps=1..30` limits |
 | `POST /api/v1/camera/captures` | Body `{}`; saves a capture and returns `captureId` and download `url` |
 | `GET /api/v1/camera/captures/{captureId}` | Download a saved JPEG |
@@ -434,6 +469,8 @@ On supported cameras, phone mode disables exposure priority, retaining automatic
 | `POST /api/v1/control/speed` | Also carries session, sequence, and command ID; `speed` is an integer 0–100 |
 | `POST /api/v1/control/renew` | `sessionId` and current motion `commandId`; renew about every 150 ms while moving |
 | `POST /api/v1/control/stop` | `sessionId`; stops and invalidates the session; create a new session for the next motion |
+| `POST /api/v1/autonomy/start` / `renew` / `stop` | Map-navigation and patrol task lifecycle; see section 2.8 and [Phone API](docs/PHONE_API.md) |
+| `POST /api/v1/voice/parse` | Optional natural-language plan; returns a validated plan without actuating hardware; see section 4.13 |
 
 Initial speed is 40, with `up/down` adjusting by 20. Old sessions cannot resume motion after a stop; over 600 ms without renewal stops the vehicle automatically. `seq` increases within each session, and duplicate requests with the same `commandId` do not execute twice. Renewals neither resend motion commands nor restart U-turn timing.
 
@@ -491,6 +528,42 @@ The program stops the vehicle before releasing resources on `Ctrl+C`, `SIGTERM`,
 
 Keyboard modes require an explicit stop; phone mode relies on action release and lease renewal. Each path still requires separate acceptance testing on the actual device.
 
+### 4.11 Indoor navigation, localization and simulation
+
+The bundled occupancy map is `python/maps/704sdi-final-v1.json` (metres, east/north, yaw 0 east and counterclockwise positive); the activity outline is `python/maps/room_activity.json`. Start live phone mode with a navigation configuration:
+
+```bash
+python3 main.py --mode phone --navigation-config /etc/astra-navigation-field-test.json
+```
+
+Use `deploy/navigation-localization.example.json` for localization-only operation and `deploy/navigation-field-test.example.json` for supervised field tests. Mounting transforms, footprint radius, braking distance, speed limits, battery thresholds, patrol points and the detector factory are read from this JSON. The production map remains `fieldValidated: false`; confirm free space, coordinates, sensor mounting and stopping behavior on site. See [docs/PHONE_API.md](docs/PHONE_API.md) for configuration fields, localization evidence and field-test results.
+
+Without hardware, use the loopback simulation:
+
+```bash
+python3 main.py --mode=phone --simulate --phone-port 18080 --capture-dir /tmp/astra-sim-captures
+```
+
+The service binds only to 127.0.0.1 and uses the real HTTP routes, task state machine and planner with simulated cameras, pose, scan, chassis and patrol events. For the phone, `hdc rport tcp:18080 tcp:18080` exposes it. For live vehicle tests, `python3 navigation_cli.py --goal 5.9 1.95 --speed 40` submits and reconciles a coordinate task; `python3 static_navigation_check.py --config ... --seconds 30 --output /tmp/astra-static.json.gz` records stationary localization and planning without sending motion commands.
+
+### 4.12 Scan mode and RGB-D recording
+
+`python3 main.py --mode scan` uses the same phone address, control, video and lidar APIs as `phone`. The phone's live video comes from Q8 while Astra+ is used by an independent RGB-D recording process. Phone disconnection still stops the vehicle under the normal rules; recording can continue. Exit any running `phone` instance before starting scan mode. Use `--usb-device` to choose another Q8 V4L2 device path.
+
+In another terminal run `python3 rgbd_scan.py --directory scans --seconds 120`. Each run creates an independent directory containing paired JPEGs, 16-bit depth PNGs aligned to color, `frames.csv` and `calibration.json`. Recording ends at the time limit or on `Ctrl+C`; frames are skipped when disk writes fall behind acquisition.
+
+### 4.13 Voice semantic parsing and place catalog
+
+Explicit local commands do not require a model. To enable complex-sentence parsing, configure the model URL, model name and optional bearer key. The service reads the optional `/etc/astra-phone-voice.env`; copy `deploy/voice.env.example` and restrict file permissions. Direct foreground runs use environment variables:
+
+```bash
+export ASTRA_VOICE_API_URL='https://example.invalid/v1/chat/completions'
+export ASTRA_VOICE_MODEL='model-name'
+export ASTRA_VOICE_API_KEY='optional-key'
+```
+
+`POST /api/v1/voice/parse` accepts `requestId`, `text`, `context` and `currentSpeed` and returns a `ready` or `clarify` result. It never actuates hardware; the phone shows the plan and executes it after confirmation within 15 s. Server validation allows at most 8 steps, 30 s of total motion, no motion after stop and only known place IDs. Named places and aliases live in `python/maps/voice_places.json` for map `704sdi-final-v1` and must match the app's `services/voice_places.json`. `voiceNavigation: true` enables the 1.2 s voice-navigation lease. See [Voice semantics](docs/VOICE_SEMANTICS.md) for configuration, request/response, errors and safety boundaries.
+
 ## 5. Dependencies
 
 ### 5.1 Device and system environment
@@ -542,14 +615,28 @@ AstraPlusCar/                         # Workspace root, not a Git repository
 ├── AstraPlusCar-device/              # This repository
 │   ├── README.md
 │   ├── docs/
-│   │   ├── PHONE_API.md              # Mobile HTTP protocol
+│   │   ├── PHONE_API.md              # Mobile HTTP protocol, navigation and calibration
+│   │   ├── VOICE_SEMANTICS.md        # Natural-language voice plans and place catalog
 │   │   └── STREAM_DIAGNOSIS_2026-10-02.md  # Stream disconnection diagnostics
-│   ├── deploy/astra-phone.service    # Official service configuration template
+│   ├── deploy/                       # Service, voice environment and navigation config templates
 │   ├── python/
 │   │   ├── main.py                   # Unified main entry point
 │   │   ├── start_phone.sh            # Official phone service startup script
 │   │   ├── motion_control.py         # Command arbitration, speed, timed actions, stopping
 │   │   ├── phone_mode.py             # HTTP sessions, renewal, and APIs
+│   │   ├── autonomy.py               # Navigation/patrol tasks and leases
+│   │   ├── navigation.py             # Grid/SE(2) planning, obstacle handling and control
+│   │   ├── lidar_localization.py     # Scan matching, global reacquisition and tracking
+│   │   ├── live_navigation.py        # Localization/planning runtime for live navigation
+│   │   ├── navigation_cli.py         # Coordinate-task command and reconnect handling
+│   │   ├── static_navigation_check.py # Stationary localization/planning diagnostic
+│   │   ├── patrol_detection.py       # Patrol detector worker and events
+│   │   ├── voice_semantics.py        # Natural-language plan validation and provider client
+│   │   ├── phone_simulation.py       # Hardware-free production HTTP service
+│   │   ├── chassis_guard.py / power_monitor.py  # Motion watchdog and battery limits
+│   │   ├── dual_camera_preview.py / usb_camera.py  # Second camera support
+│   │   ├── rgbd_scan.py              # RGB-D recording
+│   │   ├── maps/                     # Occupancy map, lidar reference, activity outline, voice places
 │   │   ├── astra_camera.py           # Astra+ acquisition and image conversion
 │   │   ├── camera_tasks.py           # Background capture tasks
 │   │   ├── camera_probe.py           # Standalone frame / photo check
@@ -611,6 +698,8 @@ On 2026-09-30, deployment to the original vehicle directory and installation of 
 
 For subsequent deployments, back up and compare the original directory first, ensuring Python code, SDK dependencies, and models match. Run `systemctl daemon-reload` after updating service templates. Files replaced during this deployment are backed up at `/home/HwHiAiUser/astra-backups/phone-20260930`.
 
+The service template declares an optional voice environment file (`/etc/astra-phone-voice.env`). For navigation, point `ASTRA_NAVIGATION_CONFIG` or `--navigation-config` at the JSON matching the current calibration; a systemd drop-in or environment file can supply it. Voice, navigation and service examples are under `deploy/`.
+
 ### 7.4 Offline and physical-vehicle validation
 
 Run device-side offline tests from this repository's root; the development environment requires NumPy and OpenCV:
@@ -620,7 +709,9 @@ PYTHONPATH=python python3 -m unittest discover -s python/test/offline -v
 PYTHONPATH=python python3 -m unittest discover -s python/test/utils -p test_camera_broadcaster.py -v
 ```
 
-Coverage includes mode arguments, shared frames, captures, HTTP, voice/keyboard takeover, timing, stopping, and resource cleanup. Tests may skip when a sandbox lacks loopback ports or POSIX shared memory. Other historical cases in `python/test/` use old interfaces and hardware dependencies and are separate from these offline checks.
+Coverage includes mode arguments, shared frames, captures, HTTP, voice/keyboard takeover, timing, stopping, resource cleanup, navigation planning and obstacle handling, chassis guard, voice-plan validation, hardware-free HTTP simulation, dual-camera handling and RGB-D scan recording. Tests may skip when a sandbox lacks loopback ports or POSIX shared memory. Other historical cases in `python/test/` use old interfaces and hardware dependencies and are separate from these offline checks.
+
+From the HarmonyOS repository, run the cross-repository checks with `node tools/check-voice-control.cjs`, `node tools/check-phone-control.cjs` and `node tools/check-camera-stream.cjs`. For the 2026-12-23 update, the device offline suite, all three Node checks and the debug HAP build passed.
 
 HTTP physical-vehicle check entry point (run from the repository root):
 
@@ -630,4 +721,4 @@ python3 python/test/live_phone_api.py --base-url http://192.168.8.204:8080
 
 By default, it checks status, video, capture creation, and downloads without motion commands, creating one capture on the vehicle. Add `--motion` **only with the wheels safely lifted** to check short motion, speed, renewal, stopping, and connection-loss protection.
 
-Prior physical-vehicle records confirm Astra+ color acquisition, non-black captures, 10-minute continuous acquisition, and same-WLAN mobile video, lidar, captures, and gallery. Phone API motion checks were brief and performed only with wheels lifted, confirming command acceptance, stopping, and 600 ms connection-loss protection. **Actual wheel directions, ground driving, each AI scene, voice driving, and app-background stopping still require separate on-site validation; offline tests cannot replace this acceptance.**
+Prior physical-vehicle records confirm Astra+ color acquisition, non-black captures, 10-minute continuous acquisition, and same-WLAN mobile video, lidar, captures, and gallery. Phone API motion checks were brief and performed only with wheels lifted, confirming command acceptance, stopping, and 600 ms connection-loss protection. Navigation field records (lidar localization, static planning and short motion) are in [docs/PHONE_API.md](docs/PHONE_API.md). **Actual wheel directions, ground driving, each AI scene, voice driving, voice navigation, map-navigation arrival and dynamic avoidance still require separate on-site validation; offline tests cannot replace this acceptance.**

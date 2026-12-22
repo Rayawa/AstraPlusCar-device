@@ -66,9 +66,9 @@ class AutonomousTasks:
             self._finish('stopped', arbiter)
 
     def _expire(self, arbiter):
-        # Persistent navigation runs to completion even across WLAN disconnects;
-        # only explicit stop, arrival, new goal, or fatal fault ends it.
-        if self.busy and self.operation['kind'] != 'navigation' and self.clock() >= self.lease_until:
+        # Map navigation has an infinite lease. Voice navigation and patrol
+        # stop when their controlling client stops renewing.
+        if self.busy and self.clock() >= self.lease_until:
             self._finish('failed', arbiter, '自动任务连接超时，已停止', 'lease_expired')
 
     def _operation_snapshot(self):
@@ -158,6 +158,9 @@ class AutonomousTasks:
                 raise NavigationError(503, 'navigation_unavailable', 'Navigation backend unavailable')
             if data.get('mapId') != self.navigator.grid.map_id:
                 raise NavigationError(409, 'map_mismatch', 'Map version differs from the vehicle')
+            voice_navigation = data.get('voiceNavigation', False)
+            if type(voice_navigation) is not bool or (voice_navigation and kind != 'navigation'):
+                raise NavigationError(400, 'invalid_kind', 'Voice navigation requires a navigation task')
             goal = None
             if kind == 'navigation':
                 point = data.get('goal')
@@ -182,7 +185,9 @@ class AutonomousTasks:
                               'state': 'running' if kind == 'navigation' else 'armed'}
             if kind == 'navigation':
                 self.operation['goal'] = {'x': round(goal[0], 3), 'y': round(goal[1], 3)}
-                self.lease_until = math.inf
+                if voice_navigation:
+                    self.operation['voiceNavigation'] = True
+                self.lease_until = self.clock() + self.LEASE_SECONDS if voice_navigation else math.inf
             else:
                 self.lease_until = self.clock() + self.LEASE_SECONDS
             self.detection = None
@@ -205,7 +210,7 @@ class AutonomousTasks:
                     return self._operation_snapshot()
                 self.renew_sequence = seq
             self.speed = speed
-            self.lease_until = math.inf
+            self.lease_until = self.clock() + self.LEASE_SECONDS if self.operation.get('voiceNavigation') else math.inf
         else:
             if 'speed' in data:
                 raise NavigationError(400, 'invalid_speed', 'Patrol speed is a vehicle setting')
@@ -241,7 +246,7 @@ class AutonomousTasks:
 
     def status(self):
         pose = self.navigator.pose() if self.navigator else None
-        result = {'controlEpoch': self.control_epoch, 'modelReady': self.navigator.model_ready() if self.navigator else False}
+        result = {'controlEpoch': self.control_epoch, 'voiceNavigationLease': True, 'modelReady': self.navigator.model_ready() if self.navigator else False}
         if self.navigator:
             obstacles = self.navigator.obstacles() if hasattr(self.navigator, 'obstacles') else []
             if hasattr(self.navigator, 'power_status'):

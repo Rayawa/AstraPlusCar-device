@@ -207,6 +207,21 @@ class NavigationTest(unittest.TestCase):
         self.assertEqual(self.chassis.velocity, (0, 0, 0))
         self.assertEqual(self.request('renew', 'patrol-exp')['state'], 'failed')
 
+    def test_voice_navigation_lease_stops_and_cannot_restart(self):
+        result = self.request('start', 'voice', kind='navigation', mapId=self.grid.map_id,
+                              goal={'x': 7.0, 'y': 2.0}, speed=100, voiceNavigation=True)
+        self.assertTrue(result['voiceNavigation'])
+        self.assertTrue(self.phone.status()['voiceNavigationLease'])
+        self.advance(.6, identifier='voice')
+        self.advance(2, identifier='voice', renew=False)
+        status = self.phone.status()
+        self.assertEqual(status['autonomy']['code'], 'lease_expired')
+        self.assertFalse(status['moving'])
+        self.assertEqual(self.request('renew', 'voice')['state'], 'failed')
+        with self.assertRaises(NavigationError):
+            self.request('start', 'voice', kind='navigation', mapId=self.grid.map_id,
+                         goal={'x': 7.0, 'y': 2.0}, voiceNavigation=True)
+
     def test_stop_before_start_queued_and_manual_exclusion(self):
         start, stop = Future(), Future()
         base = {'bootId': self.phone.boot_id, 'operationId': 'late'}

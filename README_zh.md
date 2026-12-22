@@ -5,11 +5,15 @@
 
 AstraPlusCar 是一台以 **Orange Pi AI Pro（Ascend 平台）** 为主控的智能小车。设备端用一套 Python 统一主程序驱动麦轮底盘、Astra+ 相机与 Slamtec 雷达，并运行 Ascend 离线模型完成标识识别、巡线与目标跟踪；手机端用 HarmonyOS 应用通过局域网 HTTP 遥控小车、观看实时画面并把截图存入私有图库。
 
+2026-12-23：新增地点语音导航与独立的语音导航租约。地图导航在车端跨 WLAN 中断持续运行，语音导航和巡检使用 1.2 s 租约。手机与车端共用 6 个地点，详见 2.8 节。
+
+2026-12-22：新增持久室内地图导航、雷达定位、障碍绕行与校准雷达掩码；巡检检测、底盘与电源保护、双摄、无车 HTTP 仿真和 RGB-D 扫描。
+
 2026-10-29：新增手机自然语言语义解析接口。模型只生成受限动作计划，手机核对确认后通过原有控制 API 执行；本地停车通道和失联看门狗保持。模型默认未配置，配置项、追问与确认流程及 HTTP 契约见 [自然语言语音控制](docs/VOICE_SEMANTICS.md)。本次仅进行编译与离线验证，不更新实车服务。
 
 | 项目 | 内容 |
 | --- | --- |
-| 设备端入口 | `python3 main.py --mode manual`（另可选 `cmd` / `easy` / `phone` / `voice`） |
+| 设备端入口 | `python3 main.py --mode manual`（另可选 `cmd` / `easy` / `phone` / `voice` / `scan`） |
 | 手机连接地址 | `http://<小车地址>:8080`（2026-09-30 实车联调为 `http://192.168.8.204:8080`） |
 | 车端部署目录 | `/home/HwHiAiUser/E2E-Samples-ziyan/src/E2E-Sample/Car/python` |
 | 硬件平台 | Orange Pi AI Pro / Ascend CANN / Python 3.9 / Linux |
@@ -92,6 +96,8 @@ AstraPlusCar 是一台以 **Orange Pi AI Pro（Ascend 平台）** 为主控的�
 | 目标跟踪 Tracking | `cmd` 中输入 `Tracking` | AI 自动跟踪目标 | `weights/tracking.om`（需自备） |
 | 手机遥控 | `--mode phone` | HarmonyOS App | 手机 + 同一 WLAN |
 | 地图导航及巡检 | `--mode phone` | App 点选目标或启动巡检 | 已支持无车仿真，实车需地图、雷达及底盘标定，巡检另需检测模型 |
+| 地点语音导航 | App 语音模式，必要时使用 `/api/v1/voice/parse` | “去门口拍照”“回家”等 | 共享地点目录、当前地图、可选语义模型 |
+| RGB-D 房间扫描 | `--mode scan` + `rgbd_scan.py` | 录制配对的彩色/深度帧 | Astra+ RGB-D 与 Q8/USB 相机 |
 | 语音驾驶 | `--mode voice` 或 `--voice` | 中文短句 | Vosk + 麦克风 + 中文模型 |
 | 截图 | 键盘 `p`、语音“拍照”、网页、手机 | 保存最新完整帧 | 相机 |
 | 雷达距离监测 | `--lidar` / `--radar`；`phone` 自动开启 | 网页或 API 只读显示 | Slamtec 雷达 |
@@ -144,7 +150,8 @@ SSH 终端里单键输入、不按回车，初始速度控制值 40（范围 0�
 - **相机**：1280×720 @ 30 FPS 采集，并以 MJPEG 原始数据发布到共享最新帧槽；驾驶预览用半尺寸解码生成 640×360、质量 75 的 JPEG 以降低无线带宽，截图仍解码完整 720p。
 - **双摄**：Astra Plus 与独立 USB 摄像头提供各自的视频流、相机状态及截图，App 通过 `source` 选取画面。双摄硬件联调待完成。
 - **控制安全**：运动指令带会话（`sessionId`）、递增序号（`seq`）与唯一命令 ID；按住动作时 App 约每 150 ms 续期，**超过 600 ms 未续期车端自动停车并使会话失效**；停止后旧会话不能恢复运动，重复命令不会执行两次。
-- **自动任务**：地图导航和巡检共用独立任务接口与 1200 ms 续期停车机制。`--mode phone --simulate` 可在电脑上运行真实 API 和路径规划，使用模拟硬件验证 App 对接。
+- **自动任务**：地图导航在车端跨 WLAN 中断持续运行，App 每 600 ms 续期更新速度；语音导航和巡检使用 1.2 s 租约，手动控制保持 600 ms。`--mode phone --simulate` 可在电脑上运行真实 API 和路径规划，使用模拟硬件验证 App 对接。
+- **地图与相机状态**：状态接口返回 `map` 位姿、障碍物与定位质量，`autonomy`、`detection`、`voiceNavigationLease`、`modelReady` 以及各路相机就绪情况。手动与自动任务仍然互斥。
 - **看门狗**：App 侧视频超过 2 秒无新帧即停止控制并断开，前台按退避策略自动重连，重连后不会重放旧动作。
 
 完整 API 契约见 [docs/PHONE_API.md](docs/PHONE_API.md)，参数与排查见 4.9 节。
@@ -173,6 +180,27 @@ SSH 终端里单键输入、不按回车，初始速度控制值 40（范围 0�
 用 Vosk 离线中文模型识别短句并映射为按键：前进/后退/左转/右转/左旋转/右旋转/左平移/右平移/加速/减速/掉头/拍照/停车/退出。语音运动默认持续 1 秒后自动停车，可用 `--voice-move-seconds` 调整（大于 0、不超过 5 秒）；键盘运动指令会取消旧语音动作。
 
 本车此前检查未发现系统可识别的麦克风/声卡，也没有可用中文模型，**语音驾驶仍需补齐依赖后验收**。无硬件时可用 `python3 voice_control.py 前进` 只验证文字映射。
+
+### 2.8 室内导航、定位与地点语音导航
+
+`--mode phone` 同时启动 Astra Plus、可选的第二 USB 相机和雷达，发布内置地图 `python/maps/704sdi-final-v1.json`，并提供地图导航、巡检和语音计划 HTTP 接口。坐标单位为米，x 向东、y 向北；yaw 单位为弧度，0 朝东、逆时针为正。未知地图栅格视为不可通行。共享理论活动区域位于 `python/maps/room_activity.json`，限制车体中心可选目标；其轮廓、可通行空间和占据地图仍需现场核对。
+
+地图导航在车端跨 WLAN 中断和 App 退后台持续运行。App 约每 600 ms 续期更新速度；速度 0 暂停，后续续期可恢复。终态为 `arrived`、`failed` 和 `stopped`；手动与自动运动互斥。强制停车递增 `controlEpoch`，使会话和排队指令失效，重复提交相同 `stopId` 返回原确认。状态接口返回 `map.pose`/`obstacles`/`localizationQuality`、`autonomy`（目标、路径、局部路径、阶段、目标速度和版本）、`detection`、`modelReady`、各路相机就绪情况和 `voiceNavigationLease`。请求、配置与实车记录见 [Phone API](docs/PHONE_API.md)。
+
+定位使用雷达扫描与房间地图匹配：距离特征和自由空间射线、近距降权、校准安装回波、防瞬移过滤；仅在连续一致匹配后发布局部跟踪，并以独立全局重获取恢复。实时导航保留已确认锚点，跨匹配时降速，定位过期时停车等待。规划使用带净空权重的二维 A* 与 SE(2) 矩形车体足迹栅格。雷达观测到的障碍在遮挡下保留，并在两次无遮挡观测后清除；重复命中会形成局部障碍并重规划。脱困动作受相同联锁、目标速度与冷却时间约束。底盘速度限制、制动距离、低电量限速/停车和主机运动看门狗由 `deploy/navigation-*.example.json` 配置；使用 `ASTRA_NAVIGATION_CONFIG` 或 `--navigation-config`。占据地图仍为 `fieldValidated: false`，安装、可通行空间、制动与长距离跟踪仍需实车验收。
+
+巡检发送 `kind: "patrol"`，以 armed 状态启动，约每 400 ms 续期，超过 1.2 s 未续期即过期。检测工作线程复用现有相机帧报告就绪和 `detection` 事件。导航与巡检保持互斥。
+
+地点语音导航使用手机与车端共用的地点目录：玻璃房、窗边工位、空地、门口、角落和家，坐标与别名见 `python/maps/voice_places.json`，并与 HarmonyOS 目录下对应的 `voice_places.json` 保持一致。手机在本地解析常见句式；复杂句子可发送到 `/api/v1/voice/parse`，返回严格、受限的计划，由手机预览并确认。手机启动导航步骤时发送 `voiceNavigation: true`，该任务使用 1.2 s 租约而非持久地图导航租约，重连后必须重新发起；续期过期会停车并使任务进入终态。App 在地图模式显示语音目标、路径和当前速度，暂停麦克风或切换模式时保留已接受的语音任务；退后台、断联、打开连接/图库、急停或新指令会取消它。详见 [自然语言语音控制](docs/VOICE_SEMANTICS.md)。
+
+无需车辆硬件即可运行生产服务供客户端联调：
+
+```bash
+cd python
+../../.venv-rgbd/bin/python main.py --mode=phone --simulate --phone-port 18080
+```
+
+`--simulate` 仅绑定回环地址，报告 `simulation: true`，使用真实 HTTP 路由、任务状态机和规划器，底层为模拟底盘、位姿、扫描和巡检事件。`deploy/navigation-localization.example.json` 与 `deploy/navigation-field-test.example.json` 分别提供仅定位和受监督现场测试模板。车端测试可用 `python3 navigation_cli.py --goal X Y --speed PERCENT` 提交并核对坐标任务，用 `python3 static_navigation_check.py --config ... --seconds ... --output ...` 记录静止定位与规划证据，不发送运动指令。
 
 ## 3. 上手指南
 
@@ -211,6 +239,8 @@ CAMERA_PY=/home/HwHiAiUser/pyorbbecsdk/venv/bin/python
 | 巡线 | `python3 main.py --mode cmd` | 输入 `LF` 后回车，需要 `weights/lfnet.om` |
 | 目标跟踪 | `python3 main.py --mode cmd` | 输入 `Tracking` 后回车，需要 `weights/tracking.om` |
 | 手机控制 | `python3 main.py --mode phone` | App 连接 `http://192.168.8.204:8080`；前台运行，`Ctrl+C` 退出 |
+| RGB-D 房间扫描 | `python3 main.py --mode scan` | 使用手机接口，由 `rgbd_scan.py` 录制；需要 Astra+ RGB-D 和 Q8/USB 相机 |
+| 无车模拟服务 | `python3 main.py --mode phone --simulate --phone-port 18080` | 回环服务，使用真实 API 与规划器，供无需硬件的客户端联调 |
 | 语音驾驶 | `python3 main.py --mode voice --voice-model /path/to/vosk-model` | 相当于手动加后台语音，需要麦克风、Vosk 和中文模型 |
 | 驾驶时网页看画面 | `python3 main.py --mode manual --camera` | 通过 SSH 隧道打开浏览器预览 |
 | 驾驶时查看雷达 | `python3 main.py --mode manual --camera --lidar` | 预览页同时显示雷达状态；不自动避障 |
@@ -271,11 +301,14 @@ python3 main.py --help
 
 | 参数 | 默认值 | 用法 |
 | --- | --- | --- |
-| `--mode` | `manual` | 选择 `manual`、`cmd`、`easy`、`phone` 或 `voice` |
-| `--manual` / `--cmd` / `--easy` / `--phone` | 无 | 对应模式的兼容简写；不能与另一个主模式参数同时使用。本文示例统一使用 `--mode` |
+| `--mode` | `manual` | 选择 `manual`、`cmd`、`easy`、`phone`、`voice` 或 `scan` |
+| `--manual` / `--cmd` / `--easy` / `--phone` / `--voice` / `--scan` | 无 | 对应模式的兼容简写；不能与另一个主模式参数同时使用。本文示例统一使用 `--mode` |
 | `--camera` | 关闭网页预览 | 在非 `phone` 模式开启本机预览；关闭它仍会采集相机，供截图与 AI 使用 |
 | `--camera-port` | `8765` | 非 `phone` 预览端口，整数 1–65535 |
 | `--phone-port` | `8080` | `phone` HTTP 端口，整数 1–65535 |
+| `--simulate` | 关闭 | 仅 `phone`；在回环地址以模拟硬件运行真实 HTTP 服务和规划器 |
+| `--navigation-config` | `ASTRA_NAVIGATION_CONFIG` | 定位、底盘标定、电池、巡检点和检测器的 JSON 配置 |
+| `--usb-device` | 现有 Q8 V4L2 路径 | `phone` 的第二相机或 `scan` 的扫描相机 |
 | `--capture-dir` | `capture` | 主程序截图目录；相对路径从启动目录计算 |
 | `--voice` | 关闭 | 附加后台语音；它是功能开关，`--mode voice` 则会映射为 `manual + --voice` |
 | `--voice-model` | 自动查找 | Vosk 模型目录，详见 4.8 节 |
@@ -411,13 +444,6 @@ python3 voice_control.py 左平移
 
 它只接收一条文本并输出按键，不监听麦克风或控制车辆。
 
-### 扫描模式
-
-`python3 main.py --mode scan` 使用与 `phone` 相同的手机地址、遥控、视频和雷达接口。手机的实时视频来自 Q8，Astra+ 由独立的 RGB-D 录制进程使用。手机断开时车辆仍按原逻辑停车，独立录制可以继续。请先正常退出正在运行的 `phone` 实例，再启动扫描模式。更换 Q8 时可用 `--usb-device` 指定 V4L2 设备路径。
-
-在另一个终端运行 `python3 rgbd_scan.py --directory scans --seconds 120` 开始录制。每次创建独立目录，保存成对的 JPEG、对齐到彩色的 16 位深度 PNG、`frames.csv` 和 `calibration.json`。达到时限或按 `Ctrl+C` 后结束录制。磁盘写入来不及追上采集时，会跳过记录帧。
-
-
 ### 4.9 phone：手机控制与 HTTP 参数
 
 先停止后台手机服务，再启动前台手机模式：
@@ -433,8 +459,8 @@ python3 main.py --mode phone --phone-port 8080 --capture-dir capture
 
 | API | 参数 / 用途 |
 | --- | --- |
-| `GET /api/v1/status` | 查看模式、速度、运动状态、相机、雷达与服务端时间 |
-| `GET /api/v1/camera/frame.jpg` | 获取当前 JPEG，不写盘 |
+| `GET /api/v1/status` | 查看模式、速度、运动状态、相机就绪、雷达、地图位姿/障碍物/定位质量、自动任务、巡检事件、`voiceNavigationLease` 与服务端时间 |
+| `GET /api/v1/camera/frame.jpg` | 获取当前 JPEG，不写盘；可选 `source` 为 `astra` 或 `orange_pi` |
 | `GET /api/v1/camera/stream.mjpg` | 获取连续 MJPEG，支持 `?fps=1..30` 按客户端限速 |
 | `POST /api/v1/camera/captures` | 请求体 `{}`；保存截图，返回 `captureId` 和下载 `url` |
 | `GET /api/v1/camera/captures/{captureId}` | 下载已保存的 JPEG |
@@ -443,6 +469,8 @@ python3 main.py --mode phone --phone-port 8080 --capture-dir capture
 | `POST /api/v1/control/speed` | 同样带会话、序号和命令 ID；`speed` 为 0–100 的整数 |
 | `POST /api/v1/control/renew` | `sessionId` 与当前运动的 `commandId`；运动期间约每 150 ms 续期 |
 | `POST /api/v1/control/stop` | `sessionId`；停车并使会话失效，下次运动重新建会话 |
+| `POST /api/v1/autonomy/start` / `renew` / `stop` | 地图导航和巡检任务生命周期；见 2.8 节与 [Phone API](docs/PHONE_API.md) |
+| `POST /api/v1/voice/parse` | 可选自然语言计划；只返回经校验的计划，不操作硬件；见 4.13 节 |
 
 速度初始值为 40，`up/down` 每次调 20。停止后旧会话不能恢复运动；未续期超过 600 ms 会自动停车。`seq` 在会话内递增，同一个 `commandId` 的重复请求不会执行两次；续期不会重新发运动指令或重启掉头计时。
 
@@ -500,6 +528,42 @@ systemctl stop astra-phone
 
 键盘模式须主动停车，手机模式依赖动作释放与续期保护；这些路径仍需在实际设备上分别验收。
 
+### 4.11 室内导航、定位与仿真
+
+内置占据地图为 `python/maps/704sdi-final-v1.json`（米制，x 向东、y 向北，yaw 0 朝东、逆时针为正）；活动范围见 `python/maps/room_activity.json`。使用导航配置启动实时 phone 模式：
+
+```bash
+python3 main.py --mode phone --navigation-config /etc/astra-navigation-field-test.json
+```
+
+`deploy/navigation-localization.example.json` 用于仅定位，`deploy/navigation-field-test.example.json` 用于受监督现场测试。安装变换、车体半径、制动距离、速度限制、电池阈值、巡检点和检测器工厂均从该 JSON 读取。生产地图仍为 `fieldValidated: false`，可通行空间、坐标、雷达安装和停车行为须现场确认。配置字段、定位证据与现场记录见 [docs/PHONE_API.md](docs/PHONE_API.md)。
+
+无需硬件时可启动回环仿真：
+
+```bash
+python3 main.py --mode=phone --simulate --phone-port 18080 --capture-dir /tmp/astra-sim-captures
+```
+
+服务只监听 127.0.0.1，使用真实 HTTP 路由、任务状态机和规划器，底层为模拟相机、位姿、扫描、底盘与巡检事件。手机侧可用 `hdc rport tcp:18080 tcp:18080` 访问。车端测试可用 `python3 navigation_cli.py --goal 5.9 1.95 --speed 40` 提交并核对坐标任务；`python3 static_navigation_check.py --config ... --seconds 30 --output /tmp/astra-static.json.gz` 只记录静止定位与规划，不发送运动指令。
+
+### 4.12 扫描模式与 RGB-D 录制
+
+`python3 main.py --mode scan` 使用与 `phone` 相同的手机地址、遥控、视频和雷达接口。手机实时视频来自 Q8，Astra+ 由独立的 RGB-D 录制进程使用。手机断开时车辆仍按原逻辑停车，录制可以继续。请先正常退出正在运行的 `phone` 实例，再启动扫描模式。更换 Q8 时可用 `--usb-device` 指定 V4L2 设备路径。
+
+在另一个终端运行 `python3 rgbd_scan.py --directory scans --seconds 120` 开始录制。每次创建独立目录，保存成对的 JPEG、对齐到彩色的 16 位深度 PNG、`frames.csv` 和 `calibration.json`。达到时限或按 `Ctrl+C` 后结束录制；磁盘写入来不及追上采集时，会跳过记录帧。
+
+### 4.13 语音语义解析与地点目录
+
+明确的本地指令不需要模型。启用复杂语句解析时配置模型 URL、模型名称和可选 Bearer 密钥；服务读取可选的 `/etc/astra-phone-voice.env`，可由 `deploy/voice.env.example` 复制并限制文件权限。前台直接运行时使用环境变量：
+
+```bash
+export ASTRA_VOICE_API_URL='https://example.invalid/v1/chat/completions'
+export ASTRA_VOICE_MODEL='model-name'
+export ASTRA_VOICE_API_KEY='optional-key'
+```
+
+`POST /api/v1/voice/parse` 接收 `requestId`、`text`、`context` 和 `currentSpeed`，返回 `ready` 或 `clarify`。接口只生成计划，不操作硬件；手机预览后须在 15 s 内确认才执行。服务端校验最多 8 步、总运动最多 30 s、停车后不得运动，并且只接受已知地点 ID。地点名称和别名位于地图 `704sdi-final-v1` 的 `python/maps/voice_places.json`，须与 App 的 `services/voice_places.json` 一致。`voiceNavigation: true` 启用 1.2 s 语音导航租约。配置、请求响应、错误和安全边界见 [自然语言语音控制](docs/VOICE_SEMANTICS.md)。
+
 ## 5. 项目依赖
 
 ### 5.1 设备与系统环境
@@ -551,14 +615,28 @@ AstraPlusCar/                         # 工作区根目录，不是 Git 仓库
 ├── AstraPlusCar-device/              # 本仓库
 │   ├── README.md
 │   ├── docs/
-│   │   ├── PHONE_API.md              # 手机 HTTP 协议
+│   │   ├── PHONE_API.md              # 手机 HTTP 协议、导航与标定
+│   │   ├── VOICE_SEMANTICS.md        # 自然语言语音计划与地点目录
 │   │   └── STREAM_DIAGNOSIS_2026-10-02.md  # 断流诊断记录
-│   ├── deploy/astra-phone.service    # 正式服务配置模板
+│   ├── deploy/                       # 服务、语音环境与导航配置模板
 │   ├── python/
 │   │   ├── main.py                   # 统一主入口
 │   │   ├── start_phone.sh            # 正式 phone 服务启动脚本
 │   │   ├── motion_control.py         # 指令仲裁、速度、定时动作、停车
 │   │   ├── phone_mode.py             # HTTP 会话、续期与 API
+│   │   ├── autonomy.py               # 导航/巡检任务与租约
+│   │   ├── navigation.py             # 栅格/SE(2) 规划、障碍处理与控制
+│   │   ├── lidar_localization.py     # 扫描匹配、全局重获取与跟踪
+│   │   ├── live_navigation.py        # 实时导航定位/规划运行时
+│   │   ├── navigation_cli.py         # 坐标任务提交与重连处理
+│   │   ├── static_navigation_check.py # 静止定位/规划诊断
+│   │   ├── patrol_detection.py       # 巡检检测线程与事件
+│   │   ├── voice_semantics.py        # 自然语言计划校验与模型客户端
+│   │   ├── phone_simulation.py       # 无硬件生产 HTTP 服务
+│   │   ├── chassis_guard.py / power_monitor.py  # 运动看门狗与电池限制
+│   │   ├── dual_camera_preview.py / usb_camera.py  # 第二相机支持
+│   │   ├── rgbd_scan.py              # RGB-D 录制
+│   │   ├── maps/                     # 占据地图、雷达参考、活动范围与地点目录
 │   │   ├── astra_camera.py           # Astra+ 取流与图像转换
 │   │   ├── camera_tasks.py           # 后台截图任务
 │   │   ├── camera_probe.py           # 独立取帧 / 拍照检查
@@ -620,6 +698,8 @@ AstraPlusCar/                         # 工作区根目录，不是 Git 仓库
 
 后续部署先备份并比较原目录，确认 Python 代码、SDK 依赖与模型相互匹配；更新服务模板后执行 `systemctl daemon-reload`。本次被替换文件的备份位于 `/home/HwHiAiUser/astra-backups/phone-20260930`。
 
+服务模板声明了可选的语音环境文件 `/etc/astra-phone-voice.env`。导航可通过 `ASTRA_NAVIGATION_CONFIG` 或 `--navigation-config` 指向匹配当前标定的 JSON，可由 systemd drop-in 或环境文件提供。语音、导航与服务示例位于 `deploy/`。
+
 ### 7.4 离线与实车验证
 
 设备端离线测试在本仓库根目录运行，开发环境需要 NumPy 和 OpenCV：
@@ -629,7 +709,9 @@ PYTHONPATH=python python3 -m unittest discover -s python/test/offline -v
 PYTHONPATH=python python3 -m unittest discover -s python/test/utils -p test_camera_broadcaster.py -v
 ```
 
-覆盖模式参数、共享帧、截图、HTTP、语音与键盘接管、计时、停车和资源清理。沙箱不支持回环端口或 POSIX 共享内存时，相应测试可能跳过；`python/test/` 其他历史用例包含旧接口和硬件依赖，不能与这套离线检查混为一谈。
+覆盖模式参数、共享帧、截图、HTTP、语音与键盘接管、计时、停车、资源清理、导航规划与障碍处理、底盘保护、语音计划校验、无硬件 HTTP 仿真、双摄处理与 RGB-D 扫描录制。沙箱不支持回环端口或 POSIX 共享内存时，相应测试可能跳过；`python/test/` 其他历史用例包含旧接口和硬件依赖，不能与这套离线检查混为一谈。
+
+在 HarmonyOS 仓库运行跨端检查：`node tools/check-voice-control.cjs`、`node tools/check-phone-control.cjs` 与 `node tools/check-camera-stream.cjs`。2026-12-23 更新已在设备端离线测试、三项 Node 检查和 debug HAP 构建中通过。
 
 HTTP 实车检查入口（在仓库根目录执行）：
 
@@ -639,4 +721,4 @@ python3 python/test/live_phone_api.py --base-url http://192.168.8.204:8080
 
 默认检查状态、视频、截图创建和下载，不发送运动指令；它会在车端创建一张截图。**仅在车轮安全架空后**加 `--motion`，检查短时运动、速度、续期、停车和失联保护。
 
-此前实车记录确认了 Astra+ 彩色取流、非黑截图、10 分钟连续采集，以及手机同 WLAN 下的视频、雷达、截图和图库。Phone API 的运动检查仅在车轮悬空时短时进行，已确认接口接受、停车和 600 ms 失联保护。**实际轮向、落地行驶、各 AI 场景、语音驾驶及 App 后台停车仍需现场分别验证；离线测试不能代替这些验收。**
+此前实车记录确认了 Astra+ 彩色取流、非黑截图、10 分钟连续采集，以及手机同 WLAN 下的视频、雷达、截图和图库。Phone API 的运动检查仅在车轮悬空时短时进行，已确认接口接受、停车和 600 ms 失联保护。导航实车记录（雷达定位、静止规划与短距运动）见 [docs/PHONE_API.md](docs/PHONE_API.md)。**实际轮向、落地行驶、各 AI 场景、语音驾驶、语音导航、地图导航到达及动态避障仍需现场分别验证；离线测试不能代替这些验收。**

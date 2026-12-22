@@ -44,11 +44,11 @@ Phone mode starts Astra Plus and, when the USB device is present, the separate O
 
 | Endpoint | JSON request | Success response |
 | --- | --- | --- |
-| `POST /api/v1/autonomy/start` | `bootId`, `controlEpoch`, `operationId`, `kind`, `mapId`, `goal` and optional `speed` for navigation | `operationId`, `kind`, `state: "running"` (navigation) or `"armed"` (patrol) |
+| `POST /api/v1/autonomy/start` | `bootId`, `controlEpoch`, `operationId`, `kind`, `mapId`, `goal` and optional `speed`, `voiceNavigation` for navigation | `operationId`, `kind`, `state: "running"` (navigation) or `"armed"` (patrol) |
 | `POST /api/v1/autonomy/renew` | `bootId`, `controlEpoch`, `operationId`, optional `speed` and increasing `seq` for navigation | `operationId`, `kind`, `state: "running"` or a terminal state |
 | `POST /api/v1/autonomy/stop` | `bootId`, `operationId`, optional `force: true` and unique `stopId` | `operationId`, `kind`, `state: "stopped"`, `controlEpoch` for force stop |
 
-Navigation starts in `running` and remains active across WLAN outages. Renewals every 600 ms update the target speed and return state; they do not maintain a navigation lease. Speed zero pauses movement. Patrol starts armed, renews every 400 ms and expires after 1.2 seconds. The manual lease remains 600 ms. Terminal states are `arrived`, `failed` and `stopped`. Manual and automatic motion are mutually exclusive.
+Map navigation starts in `running` and remains active across WLAN outages. Renewals every 600 ms update the target speed and return state. When `voiceNavigation: true` is specified, the same navigation engine uses a 1.2 s client lease, and the operation returns `voiceNavigation: true`. Status advertises support with `voiceNavigationLease: true`. Voice navigation expires safely when renewals stop and must be requested again after reconnection. Speed zero pauses movement. Patrol starts armed, renews every 400 ms and expires after 1.2 seconds. The manual lease remains 600 ms. Terminal states are `arrived`, `failed` and `stopped`. Manual and automatic motion are mutually exclusive.
 
 A forced stop cancels all movement, increments the boot-scoped `controlEpoch`, invalidates manual sessions and queued commands, and retires the requested operation ID. Retrying the same `stopId` returns the original acknowledgement. Read `controlEpoch` from status before opening a manual session or starting/renewing an automatic task. An omitted epoch is accepted only at epoch zero. Increasing navigation update sequences ensure a late speed update cannot undo a newer one. A deliberate restart of the vehicle service has a new `bootId` and starts with no task. A lost WLAN stop request can be retried on reconnect, and local collision protection continues independently.
 
