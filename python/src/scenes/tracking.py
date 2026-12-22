@@ -4,7 +4,7 @@ import os
 
 import numpy as np
 
-from src.actions import SetServo, Stop, TurnLeft, TurnRight, Advance
+from src.actions import Stop, TurnLeft, TurnRight, Advance
 from src.models import YoloV5
 from src.scenes.base_scene import BaseScene
 from src.utils import log
@@ -23,7 +23,6 @@ class Tracking(BaseScene):
             return True
         self.model = YoloV5(model_path)
         log.info(f'{self.__class__.__name__} model init succ.')
-        self.ctrl.execute(SetServo(servo=[90, 65]))
         return False
 
     def loop(self):
@@ -31,7 +30,6 @@ class Tracking(BaseScene):
         if ret:
             log.error(f'{self.__class__.__name__} init failed.')
             return
-        frame = np.ndarray((self.height, self.width, 3), dtype=np.uint8, buffer=self.broadcaster.buf)
         log.info(f'{self.__class__.__name__} loop start')
         last_action = None
         last_not_seen = True
@@ -43,8 +41,12 @@ class Tracking(BaseScene):
                 break
             if self.pause_sign.value:
                 continue
+            if not self.camera_is_fresh():
+                log.error('Camera stream stopped; stopping Tracking')
+                self.ctrl.execute(Stop())
+                break
 
-            img_bgr = frame.copy()
+            img_bgr = self.read_camera()
             bboxes = self.model.infer(img_bgr)
             log.info(f'{bboxes}')
             if not bboxes:

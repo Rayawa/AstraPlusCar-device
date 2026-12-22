@@ -1,0 +1,7 @@
+{
+  "localization": {
+    "lidar_x_m": 0.0,
+    "lidar_y_m": 0.0,
+    "lidar_yaw_deg": 0.0
+  }
+}

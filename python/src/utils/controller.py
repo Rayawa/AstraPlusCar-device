@@ -11,6 +11,7 @@ import tty
 import termios
 import signal
 import time
+from chassis_guard import ChassisGuard
 import logging as log
 from argparse import ArgumentParser
 from multiprocessing import Process, Queue
@@ -19,7 +20,7 @@ import src.utils.chassis_control_node as mecanum
 import serial
 from filelock import FileLock
 
-from src.actions.base_action import BaseAction,SetServo
+from src.actions.base_action import BaseAction, SetServo, Sleep
 from src.actions.complex_actions import ComplexAction,TurnAround
 from src.utils.common_utils import SingleTonType
 from src.utils.logger import logger_instance as log
@@ -90,7 +91,28 @@ class Controller():
     #     self.send_to_device(state)
     def __init__(self):
         self.chassis = mecanum.MecanumChassis()  # Initialize MecanumChassis
-       # self.board = rrc.Board()
+        self.motion_guard = ChassisGuard(self.chassis.set_velocity, log.error, timeout=0.75)
+
+    @property
+    def motion_fault(self):
+        return self.motion_guard.fault
+
+    @property
+    def motion_fault_reason(self):
+        return self.motion_guard.fault_reason
+
+    def clear_motion_fault(self):
+        self.motion_guard.clear_fault()
+
+    def start_motion_watchdog(self):
+        self.motion_guard.start()
+
+    def heartbeat(self):
+        self.motion_guard.heartbeat()
+
+    def close_motion_watchdog(self):
+        self.motion_guard.close()
+
     # 执行动作序列
     # def execute(self, action):
     #     speed, direction, angular_rate = action.generate_speed_setting()
@@ -99,6 +121,9 @@ class Controller():
             if isinstance(action, ComplexAction):
                  for sub_action in action.action_seq:
                    self.execute(sub_action)
+            elif isinstance(action, Sleep):
+                 # Keep the current chassis command active during timed actions.
+                 time.sleep(action.sleep_time)
             elif isinstance(action, SetServo):
                  speed, positions = action.UpServo()  # 默认执行 RightServo 方法，可以根据需要修改
                  self.board.pwm_servo_set_position(speed, positions)
@@ -116,7 +141,7 @@ class Controller():
                  self.board.pwm_servo_set_position(speed, positions)
             else:
                 speed, direction, angular_rate = action.generate_speed_setting()
-                self.chassis.set_velocity(speed, direction, angular_rate)
+                self.motion_guard.write(speed, direction, angular_rate)
     #     with self._lock:
     #         # 从序列化文件更新当前控制器的相关参数
     #         self._update()

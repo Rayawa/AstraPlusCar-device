@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 import os
+import select
 import sys
 import threading
 import tty
 
 import termios
-from yaml import safe_load
 
 
 # 单例类
@@ -30,36 +30,43 @@ def path_check(path: str):
 
 
 def load_yaml(config_path: str):
+    from yaml import safe_load
     path_check(config_path)
     with open(config_path, 'r') as f:
         config = safe_load(f.read())
     return config
 
 
-def getkey():
-    old_settings = termios.tcgetattr(sys.stdin)
-    tty.setcbreak(sys.stdin.fileno())
+def getkey(timeout=None):
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
     try:
-        while True:
-            b = os.read(sys.stdin.fileno(), 3).decode()
-            if len(b) == 3:
-                k = ord(b[2])
-            else:
-                k = ord(b)
-            key_mapping = {
-                127: 'backspace',
-                10: 'return',
-                32: 'space',
-                9: 'tab',
-                27: 'esc',
-                65: 'up',
-                66: 'down',
-                67: 'right',
-                68: 'left'
-            }
-            return key_mapping.get(k, chr(k))
+        if timeout is not None and not select.select([fd], [], [], timeout)[0]:
+            return None
+        key = os.read(fd, 1)
+        if not key:
+            raise EOFError('Keyboard input closed')
+        if key == b'\x1b':
+            # Escape is also the first byte of an arrow-key sequence. Only
+            # consume the following bytes when they actually arrive.
+            if not select.select([fd], [], [], 0.05)[0]:
+                return 'esc'
+            prefix = os.read(fd, 1)
+            if prefix in (b'[', b'O') and select.select([fd], [], [], 0.05)[0]:
+                direction = os.read(fd, 1)
+                return {
+                    b'A': 'up', b'B': 'down', b'C': 'right', b'D': 'left'
+                }.get(direction)
+            return None
 
-    except TypeError:
-        pass
+        mapping = {
+            b'\x7f': 'backspace', b'\n': 'return', b'\r': 'return',
+            b' ': 'space', b'\t': 'tab'
+        }
+        if key in mapping:
+            return mapping[key]
+        char = key.decode('ascii', errors='ignore')
+        return char.lower() if char.isalpha() else char or None
     finally:
-        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_settings)
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)

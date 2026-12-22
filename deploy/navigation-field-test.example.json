@@ -1,0 +1,39 @@
+{
+  "calibration": {
+    "robot_radius_m": 0.19,
+    "robot_length_m": 0.30,
+    "robot_width_m": 0.23,
+    "braking_distance_m": 0.06,
+    "max_speed_mm_s": 200,
+    "max_physical_speed_mm_s": 360,
+    "lidar_x_m": 0.0,
+    "lidar_y_m": 0.0,
+    "lidar_yaw_deg": 0.0,
+    "max_self_echo_range_mm": 230,
+    "self_echoes": [
+      {
+        "angle_min_deg": 39,
+        "angle_max_deg": 48,
+        "distance_min_mm": 80,
+        "distance_max_mm": 180
+      },
+      {
+        "angle_min_deg": 146,
+        "angle_max_deg": 230,
+        "distance_min_mm": 80,
+        "distance_max_mm": 230
+      },
+      {
+        "angle_min_deg": 303,
+        "angle_max_deg": 312,
+        "distance_min_mm": 80,
+        "distance_max_mm": 180
+      }
+    ]
+  },
+  "field_test": {
+    "activity_polygon": true,
+    "obstacle_margin_m": 0.005,
+    "arrival_tolerance_m": 0.12
+  }
+}

@@ -1,110 +1,197 @@
+import time
 from ctypes import c_bool
-from datetime import datetime
-from multiprocessing import shared_memory, Value
+from multiprocessing import get_context, shared_memory
+
+_context = get_context("spawn")
+Event, Lock, Value = _context.Event, _context.Lock, _context.Value
 
 import cv2
 import numpy as np
-import pynng
-import struct
+
 from src.utils.logger import logger_instance as log
-# from pyorbbecsdk import Config
-# from pyorbbecsdk import OBError
-# from pyorbbecsdk import OBSensorType, OBFormat
-# from pyorbbecsdk import Pipeline, FrameSet
-# from pyorbbecsdk import VideoStreamProfile
-# from src.utils.utils import frame_to_bgr_image
+
 
 class CameraBroadcaster:
+    """Publish full color frames: JPEG for phone mode, BGR for AI/manual."""
+
     def __init__(self, camera_info):
         self.height = camera_info.get('height', 480)
         self.width = camera_info.get('width', 640)
         self.fps = camera_info.get('fps', 30)
+        self.jpeg_only = camera_info.get('jpeg_only', False)
+        self.usb_device = camera_info.get('usb_device')
+        self.jpeg_length = Value('i', 0, lock=False)
         self.stop_sign = Value(c_bool, False)
-        self.frame = shared_memory.SharedMemory(create=True, size=np.zeros(shape=(self.height, self.width, 3),
-                                                                           dtype=np.uint8).nbytes)
+        self.frame_lock = Lock()
+        self.frame_condition = _context.Condition(self.frame_lock)
+        self.ready = Event()
+        self.failed = Event()
+        self.last_frame_time = Value('d', 0.0, lock=False)
+        self.frame = shared_memory.SharedMemory(create=True, size=self.height * self.width * 3)
         self.memory_name = self.frame.name
 
     def run(self):
-        sender = np.ndarray((self.height, self.width, 3), dtype=np.uint8, buffer=self.frame.buf)
-
+        pipeline = None
+        sender = None
+        exposure_priority = None
         try:
-            with pynng.Sub0() as sock:
-                sock.subscribe("")
-                sock.dial("ipc:///tmp/pubsub.ipc")
+            if self.usb_device:
+                from usb_camera import usb_frames
 
-                while True:
-                    if self.stop_sign.value:
-                        self.frame.close()
-                        self.frame.unlink()
-                        break
-                    msg =  sock.recv_msg()
-                    format_string = 'II' 
-                    result = struct.unpack(format_string, msg.bytes[:struct.calcsize(format_string)])
-                    width= 1920
-                    height= 1080
-                    #print(result) 
-                    yuv420sp = np.frombuffer(msg.bytes[struct.calcsize(format_string):], dtype=np.uint8).reshape(height + height // 2, width)
-                    mBgr = cv2.cvtColor(yuv420sp, cv2.COLOR_YUV2BGR_NV21)
-                    sender[:] = mBgr[:]
-        except (KeyboardInterrupt, SystemExit):
-            log.info('Cam broadcaster closing')
+                sender = np.ndarray((self.height * self.width * 3,), dtype=np.uint8,
+                                    buffer=self.frame.buf)
+                frames = usb_frames(lambda: self.stop_sign.value, self.usb_device,
+                                    self.width, self.height, self.fps)
+                try:
+                    for jpeg, _ in frames:
+                        self.publish_jpeg(sender, jpeg)
+                finally:
+                    frames.close()
+                return
+
+            # Import in the child so startup failures reach the failed event.
+            from astra_camera import frame_to_bgr_image, open_color_pipeline
+            if self.jpeg_only:
+                from astra_camera import (frame_to_jpeg, prefer_color_frame_rate,
+                                          restore_color_exposure_priority)
+
+            pipeline, profile = open_color_pipeline(self.width, self.height, self.fps)
+            if self.jpeg_only:
+                try:
+                    exposure_priority = prefer_color_frame_rate(pipeline)
+                    log.info(f'Phone color frame-rate priority; original exposure priority: {exposure_priority}')
+                except Exception:
+                    log.exception('Could not set color frame-rate priority')
+            log.info(f'Astra+ color profile: {profile}')
+            sender = np.ndarray((self.height * self.width * 3,) if self.jpeg_only else
+                                (self.height, self.width, 3), dtype=np.uint8, buffer=self.frame.buf)
+            last_frame = time.monotonic()
+
+            while not self.stop_sign.value:
+                frames = pipeline.wait_for_frames(200)
+                color_frame = frames.get_color_frame() if frames is not None else None
+                if self.jpeg_only and color_frame is not None:
+                    last_frame = self.publish_jpeg(sender, frame_to_jpeg(color_frame))
+                    continue
+                image = frame_to_bgr_image(color_frame) if color_frame is not None else None
+                if image is None:
+                    if time.monotonic() - last_frame > 5:
+                        raise TimeoutError('Astra+ color stream produced no frames for 5 seconds')
+                    continue
+                if image.ndim != 3 or image.shape[2] != 3 or image.dtype != np.uint8:
+                    raise ValueError(f'Unexpected Astra+ color frame: {image.shape}, {image.dtype}')
+                if image.shape[:2] != (self.height, self.width):
+                    image = cv2.resize(image, (self.width, self.height))
+                with self.frame_condition:
+                    sender[:] = image
+                    last_frame = time.monotonic()
+                    self.last_frame_time.value = last_frame
+                    self.frame_condition.notify_all()
+                self.ready.set()
+        except Exception:
+            self.failed.set()
+            log.exception('Camera color capture failed')
+        finally:
+            self.ready.clear()
+            if pipeline is not None:
+                try:
+                    pipeline.stop()
+                except Exception:
+                    log.exception('Failed to stop Astra+ pipeline')
+                if self.jpeg_only and exposure_priority is not None:
+                    try:
+                        restore_color_exposure_priority(pipeline, exposure_priority)
+                    except Exception:
+                        log.exception('Failed to restore color exposure priority')
+            del sender
             self.frame.close()
-            self.frame.unlink()
-        # cap = cv2.VideoCapture()
-        # cap.open(0, apiPreference=cv2.CAP_V4L2)
-        # cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc('M', 'J', 'P', 'G'))
-        # cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-        # cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-        # cap.set(cv2.CAP_PROP_FPS, self.fps)
-        # sender = np.ndarray((self.height, self.width, 3), dtype=np.uint8, buffer=self.frame.buf)
 
-        # try:
-        #     while True:
-        #         if self.stop_sign.value:
-        #             self.frame.close()
-        #             self.frame.unlink()
-        #             break
-        #         start = datetime.now()
-        #         ret, frame = cap.read()
-        #         end1 = datetime.now()
-        #         resized_frame = cv2.resize(frame, (self.width, self.height))
-        #         sender[:] = resized_frame[:]
-        #         end2 = datetime.now()
-        #         log.debug(f'{self.memory_name}  read time: {end1 - start}, copy time: {end2 - end1}')
-        # except (KeyboardInterrupt, SystemExit):
-        #     log.info('Cam broadcaster closing')
-        #     self.frame.close()
-        #     self.frame.unlink()
-        #     import pynng
+    def publish_jpeg(self, sender, jpeg):
+        if not jpeg or len(jpeg) > sender.size:
+            raise ValueError('Camera JPEG does not fit shared memory')
+        with self.frame_condition:
+            sender[:len(jpeg)] = np.frombuffer(jpeg, dtype=np.uint8)
+            self.jpeg_length.value = len(jpeg)
+            stamp = time.monotonic()
+            self.last_frame_time.value = stamp
+            self.frame_condition.notify_all()
+        self.ready.set()
+        return stamp
 
-# import pynng
-# import cv2
-# import numpy as np
-# import struct
-# with pynng.Sub0() as sock:
-#         sock.subscribe("")
-#         sock.dial("ipc:///tmp/pubsub.ipc")
+    def camera_info(self):
+        return dict(height=self.height, width=self.width, fps=self.fps,
+                    frame_lock=self.frame_lock, last_frame_time=self.last_frame_time,
+                    camera_failed=self.failed, camera_ready=self.ready,
+                    jpeg_only=self.jpeg_only, jpeg_length=self.jpeg_length)
 
-#         #while True:
-#         msg =  sock.recv_msg()
-#             #(integer_value,) = struct.unpack('>I', msg.bytes)
-#            # print('Integer Value:', integer_value)
+    def read(self):
+        return read_frame(self.frame, self.camera_info())
+
+    def read_jpeg(self):
+        if not self.jpeg_only:
+            raise RuntimeError('Camera is not publishing JPEGs')
+        if not self.frame_lock.acquire(timeout=0.2):
+            raise RuntimeError('Camera frame lock timed out')
+        try:
+            self.check_fresh()
+            return bytes(self.frame.buf[:self.jpeg_length.value]), self.last_frame_time.value
+        finally:
+            self.frame_lock.release()
+
+    def wait_for_frame(self, after, timeout=0.2):
+        """Wake the encoder on publication instead of racing a polling timer."""
+        with self.frame_condition:
+            self.frame_condition.wait_for(
+                lambda: self.last_frame_time.value != after or self.failed.is_set(),
+                timeout=timeout)
+        self.check_fresh()
+
+    def check_fresh(self):
+        check_fresh(self.camera_info())
+
+    def close(self):
+        """Release the shared memory after all scene processes have exited."""
+        self.frame.close()
+        self.frame.unlink()
+
+    def wait_until_ready(self, process, timeout=10):
+        deadline = time.monotonic() + timeout
+        while not self.ready.wait(timeout=0.1):
+            if self.failed.is_set() or not process.is_alive() or time.monotonic() >= deadline:
+                return False
+        return not self.failed.is_set() and process.is_alive()
 
 
-#         format_string = 'II'  # L�����޷��ų�����(4�ֽ�)��H�����޷��Ŷ�����(2�ֽ�)
+def check_fresh(info, max_age=2):
+    failed, ready = info.get('camera_failed'), info.get('camera_ready')
+    stamp = info.get('last_frame_time')
+    # Snapshot the shared timestamp before sampling the clock. Otherwise a
+    # producer publishing between those reads can make a live frame look future-dated.
+    frame_time = stamp.value if stamp is not None else None
+    if ((failed is not None and failed.is_set()) or
+            (ready is not None and not ready.is_set()) or
+            frame_time is None or not 0 <= time.monotonic() - frame_time < max_age):
+        raise RuntimeError('Camera unavailable or frame expired; refusing stale image')
 
-#         result = struct.unpack(format_string, msg.bytes[:struct.calcsize(format_string)])
-#         width= 1920
-#         height= 1080
 
-#         yuv420sp = np.frombuffer(msg.bytes[struct.calcsize(format_string):], dtype=np.uint8).reshape(height + height // 2, width)
-#         print(result)  # ���: (262145, 513)
-
-
-#         # ת����ɫ�ռ�
-#         mBgr = cv2.cvtColor(yuv420sp, cv2.COLOR_YUV2BGR_NV21)
-
-#         # д��ͼ���ļ�
-#         cv2.imwrite("./readYuv.jpg", mBgr)
-#             #print(msg.bytes)
-
+def read_frame(memory, info):
+    """Copy one complete frame, with a bounded wait if the producer dies."""
+    lock = info['frame_lock']
+    if not lock.acquire(timeout=0.2):
+        raise RuntimeError('Camera frame lock timed out')
+    try:
+        check_fresh(info)
+        if info.get('jpeg_only', False):
+            jpeg = bytes(memory.buf[:info['jpeg_length'].value])
+            frame = None
+        else:
+            frame = np.ndarray((info['height'], info['width'], 3), dtype=np.uint8,
+                               buffer=memory.buf).copy()
+        stamp = info['last_frame_time'].value
+    finally:
+        lock.release()
+    if frame is None:
+        frame = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            raise RuntimeError('Could not decode shared camera JPEG')
+    return frame, stamp
