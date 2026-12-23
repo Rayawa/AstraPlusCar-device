@@ -232,7 +232,9 @@ class LidarService:
     def scan(self):
         with self.lock:
             scan = self.latest_scan
-        if self.error is None and scan is not None and 0 <= time.monotonic() - scan.started_at <= 0.6:
+        now = time.monotonic()
+        if (self.error is None and scan is not None and
+                0 <= now - scan.stamp <= 0.8 and 0 <= now - scan.started_at <= 1.2):
             return scan
         return None
 

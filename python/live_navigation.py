@@ -70,7 +70,8 @@ def live_navigator(config_path, lidar, camera, cleanup, report=print):
         cleanup.callback(localization.close)
         localization.start()
         return Navigator(grid, localization.pose, lambda *_: False, patrol_points=patrol_points,
-                         detector=detector, motion_ready=lambda: False)
+                         detector=detector, motion_ready=lambda: False,
+                         localization_quality=localization.quality, reset_localization=localization.reset)
     radius = positive(calibration, 'robot_radius_m')
     braking = positive(calibration, 'braking_distance_m')
     speed = positive(calibration, 'max_speed_mm_s')
@@ -128,6 +129,20 @@ def live_navigator(config_path, lidar, camera, cleanup, report=print):
                                     initial_pose=initial_pose, navigation_grid=grid, self_echoes=self_echoes)
     cleanup.callback(localization.close)
     localization.start()
+    on_motion_state = localization.set_navigation_state
+    if getattr(camera, 'depth_mailbox', None) is not None and 'depth_assist' in config:
+        from depth_assist import DepthAssist, DepthSettings
+        try:
+            assistance = DepthAssist(camera.depth_mailbox, DepthSettings.from_config(config['depth_assist']),
+                                     localization.pose, localization.obstacle_map, report)
+            assistance.start()
+            cleanup.callback(assistance.close)
+
+            def on_motion_state(active, moving=False):
+                localization.set_navigation_state(active, moving)
+                assistance.set_active(active or moving)
+        except Exception as exc:
+            report(f'Depth assist unavailable: {exc}')
     planner = cleanup.enter_context(ProcessPoolExecutor(max_workers=1, mp_context=get_context('spawn')))
     power = None
     if 'battery' in config:
@@ -142,8 +157,10 @@ def live_navigator(config_path, lidar, camera, cleanup, report=print):
                      dynamic_map=localization.obstacle_map, arrival_tolerance_m=tolerance, report=report,
                      rotation_clear=localization.rotation_clear, planner_executor=planner,
                      obstacle_source=localization.obstacles,
-                     on_motion_state=localization.set_navigation_state,
+                     observed_obstacles=localization.observed_obstacles,
+                     on_motion_state=on_motion_state,
                      clearance_profile=localization.direction_clearances,
+                     radar_sectors=localization.radar_sectors,
                      power_source=power.status if power else lambda: {"state": "unconfigured"},
                      localization_quality=localization.quality,
                      reset_localization=localization.reset)

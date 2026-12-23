@@ -7,7 +7,8 @@ import time
 import cv2
 import numpy as np
 
-from navigation import Pose
+from navigation import LOCAL_PLANNING_RANGE_M, Pose
+from lidar_probe import sector_distances
 
 
 def wrap(angle):
@@ -15,6 +16,8 @@ def wrap(angle):
 
 
 class ScanMatcher:
+    POSITION_HINT_RADIUS = 1.0
+
     def __init__(self, grid, sensor_x=0.0, sensor_y=0.0, sensor_yaw=0.0, position_mask=None):
         self.grid = grid
         # The surveyed free-space polygon is authoritative when navigation is
@@ -138,7 +141,7 @@ class ScanMatcher:
         return math.dist(a[:2], b[:2]) >= distance or abs(wrap(a[2] - b[2])) >= angle
 
     def match(self, sweep, prior=None, allow_global=True, global_margin=0.010, local_score_limit=0.115,
-              odometry_supported=False, search_radius=0.25, angle_radius=math.radians(20)):
+              odometry_supported=False, search_radius=0.25, angle_radius=math.radians(20), position_hint=None):
         points = self._matching_points(sweep)
         if len(points) < 30:
             return None
@@ -174,7 +177,12 @@ class ScanMatcher:
                             return Pose(float(winner[0]), float(winner[1]), wrap(float(winner[2])), sweep.stamp)
         if not allow_global:
             return None
-        coarse = self._candidates(self.global_xy, np.radians(np.arange(-180, 180, 15)))
+        xy = self.global_xy
+        if position_hint is not None:
+            xy = xy[np.linalg.norm(xy - position_hint, axis=1) <= self.POSITION_HINT_RADIUS]
+        if not len(xy):
+            return None
+        coarse = self._candidates(xy, np.radians(np.arange(-180, 180, 15)))
         scores = self._score(coarse, points, ray_points)
         seeds = []
         for index in scores.argsort():
@@ -186,6 +194,10 @@ class ScanMatcher:
         if not seeds:
             return None
         refined = np.concatenate([self._local(seed, 0.2, math.radians(15), 0.05, math.radians(5)) for seed in seeds])
+        if position_hint is not None:
+            refined = refined[np.linalg.norm(refined[:, :2] - position_hint, axis=1) <= self.POSITION_HINT_RADIUS]
+        if not len(refined):
+            return None
         refined_scores = self._score(refined, points, ray_points)
         if not len(refined_scores) or refined_scores.min() > 0.16:
             return None
@@ -308,6 +320,88 @@ class ScanMatcher:
         return pose, True
 
 
+class ConfirmedObstacleHits:
+    """Consecutive scan observations used by the existing map obstacle overlay."""
+    def __init__(self, grid):
+        self.grid = grid
+        self.observed = np.full(grid.cells.shape, -math.inf)
+        self.last_hits = np.zeros(grid.cells.shape, dtype=np.uint8)
+        self.earlier_hits = self.last_hits.copy()
+        self.neighbourhood = np.ones((3, 3), dtype=np.uint8)
+
+    def reset(self):
+        self.observed.fill(-math.inf)
+        self.last_hits.fill(0)
+        self.earlier_hits.fill(0)
+
+    def _cells(self, points, pose):
+        cosine, sine = math.cos(pose.yaw), math.sin(pose.yaw)
+        world = np.column_stack((pose.x + cosine * points[:, 0] - sine * points[:, 1],
+                                 pose.y + sine * points[:, 0] + cosine * points[:, 1]))
+        cells = np.floor((world - self.grid.origin) / self.grid.resolution).astype(int)
+        valid = ((cells[:, 0] >= 0) & (cells[:, 0] < self.grid.width) &
+                 (cells[:, 1] >= 0) & (cells[:, 1] < self.grid.height))
+        return cells[valid].T
+
+    def record(self, points, pose, stamp):
+        x, y = self._cells(points, pose)
+        hits = np.zeros_like(self.last_hits)
+        hits[y, x] = 1
+        recent = cv2.dilate(self.last_hits | self.earlier_hits, self.neighbourhood)
+        self.observed[(hits != 0) & (recent != 0)] = stamp
+        self.earlier_hits, self.last_hits = self.last_hits, hits
+        return hits
+
+    def update(self, points, pose, stamp):
+        self.record(points, pose, stamp)
+        return stamp - self.observed <= 0.75
+
+
+class PlanningObstacleMemory(ConfirmedObstacleHits):
+    """Remember close, confirmed hits in map coordinates across blind sectors."""
+    RANGE_M = LOCAL_PLANNING_RANGE_M
+
+    def __init__(self, grid, sensor_offset):
+        super().__init__(grid)
+        self.sensor_offset = np.asarray(sensor_offset)
+        self.clear_sweeps = self.last_hits.copy()
+
+    def reset(self):
+        super().reset()
+        self.clear_sweeps.fill(0)
+
+    def planning_hits(self, hits, pose):
+        yy, xx = np.ogrid[:self.grid.height, :self.grid.width]
+        x = self.grid.origin[0] + (xx + 0.5) * self.grid.resolution - pose.x
+        y = self.grid.origin[1] + (yy + 0.5) * self.grid.resolution - pose.y
+        return hits & (x * x + y * y <= self.RANGE_M ** 2)
+
+    def update(self, points, pose, persist):
+        near = np.linalg.norm(points, axis=1) <= self.RANGE_M
+        hits = self.record(points[near], pose, pose.stamp)
+
+        # Only rays passing through a remembered cell supply evidence that it
+        # opened up. Missing returns or rear occlusion supply no such evidence.
+        rays = points - self.sensor_offset
+        lengths = np.linalg.norm(rays, axis=1)
+        directions = rays / np.maximum(lengths[:, None], 1e-6)
+        steps = np.arange(0.05, self.RANGE_M, self.grid.resolution / 2)
+        samples = steps[None, :, None] * directions[:, None, :] + self.sensor_offset
+        valid = ((steps[None, :] < lengths[:, None] - 0.12) &
+                 (np.linalg.norm(samples, axis=2) <= self.RANGE_M))
+        x, y = self._cells(samples[valid], pose)
+        clear = np.zeros_like(hits, dtype=bool)
+        clear[y, x] = True
+        clear &= cv2.dilate(hits, self.neighbourhood) == 0
+        clear &= np.isfinite(self.observed)
+        self.clear_sweeps[~clear] = 0
+        self.clear_sweeps[clear] += 1
+        self.observed[self.clear_sweeps >= 4] = -math.inf
+        if not persist:
+            self.observed[pose.stamp - self.observed > 0.75] = -math.inf
+        return np.isfinite(self.observed)
+
+
 class LiveLocalization:
     """Run matching outside the chassis writer; reject expired scans and ambiguous matches."""
     def __init__(self, lidar, matcher, radius=None, max_speed_mm_s=None, braking_distance=None,
@@ -325,9 +419,11 @@ class LiveLocalization:
         self.latest = None
         self.latest_grid = None
         self.latest_obstacles = []
+        self.latest_observed_points = np.empty((0, 2))
         self.latest_quality = 'unavailable'
         self.reset_request = None
         self.safety_cache = None
+        self.radar_cache = None
         self.nav_active = False
         self.nav_moving = False
         self.obstacle_roi = self._build_obstacle_roi()
@@ -349,6 +445,7 @@ class LiveLocalization:
             self.latest = None
             self.latest_grid = None
             self.latest_obstacles = []
+            self.latest_observed_points = np.empty((0, 2))
             self.latest_quality = 'unavailable'
 
     def _build_obstacle_roi(self):
@@ -410,11 +507,10 @@ class LiveLocalization:
     def run(self):
         previous = None
         previous_sweep = None
-        observed = np.full(self.navigation_grid.cells.shape, -math.inf)
-        last_hits = np.zeros(self.navigation_grid.cells.shape, dtype=np.uint8)
-        earlier_hits = last_hits.copy()
-        hit_neighbourhood = np.ones((3, 3), dtype=np.uint8)
+        memory = PlanningObstacleMemory(self.navigation_grid, (self.matcher.sensor_x, self.matcher.sensor_y))
+        map_history = ConfirmedObstacleHits(self.navigation_grid)
         previous_hits = None
+        previous_map_hits = None
         obstacles = None
         obstacle_boxes = []
         pending_global = None
@@ -426,6 +522,7 @@ class LiveLocalization:
         local_retry_until = 0.0
         stamp = None
         initial_pose = self.initial_pose
+        position_hint = None
         last_report = float('-inf')
         while not self.stopping.wait(0.02):
             sweep = self.lidar.scan()
@@ -452,13 +549,13 @@ class LiveLocalization:
                 obstacles = None
                 obstacle_boxes = []
                 previous_hits = None
-                observed.fill(-math.inf)
-                last_hits.fill(0)
-                earlier_hits.fill(0)
-                if seed is not None:
-                    initial_pose = (float(seed[0]), float(seed[1]), float(seed[2]))
+                previous_map_hits = None
+                memory.reset()
+                map_history.reset()
+                initial_pose = tuple(map(float, seed)) if seed is not None and len(seed) == 3 else None
+                position_hint = tuple(map(float, seed)) if seed is not None and len(seed) == 2 else None
             absolute = False
-            if previous is not None and stamp - previous.stamp > 0.6:
+            if previous is not None and stamp - previous.stamp > 0.9:
                 previous = None
                 previous_sweep = None
                 stable_matches = 0
@@ -487,9 +584,8 @@ class LiveLocalization:
                 else:
                     previous = None
                     stable_matches = 0
-                    observed.fill(-math.inf)
-                    last_hits.fill(0)
-                    earlier_hits.fill(0)
+                    memory.reset()
+                    map_history.reset()
                     # While actively navigating, never run global search that
                     # could teleport the car to a look-alike region behind walls.
                     # Only attempt bounded local re-locking around the anchored pose.
@@ -528,7 +624,7 @@ class LiveLocalization:
                         last_absolute = None
                         last_tracked_pose = None
                         inertial_distance = 0.0
-                        candidate = self.matcher.match(sweep, global_margin=0.003)
+                        candidate = self.matcher.match(sweep, global_margin=0.003, position_hint=position_hint)
                     # Only accumulate a weak global hypothesis; five distinct,
                     # agreeing rotations must support it before a fresh local
                     # scan can publish a new fix.
@@ -558,39 +654,25 @@ class LiveLocalization:
                             global_confirmations = 0
                 if previous is not None and self.radius is not None:
                     points = self.safety_points(raw_sweep)
-                    yaw = previous.yaw
-                    rotation = np.array([[math.cos(yaw), -math.sin(yaw)],
-                                         [math.sin(yaw), math.cos(yaw)]])
-                    world = points @ rotation.T + (previous.x, previous.y)
-                    cells = np.floor((world - self.navigation_grid.origin) / self.navigation_grid.resolution).astype(int)
-                    valid = ((cells[:, 0] >= 0) & (cells[:, 0] < self.navigation_grid.width) &
-                             (cells[:, 1] >= 0) & (cells[:, 1] < self.navigation_grid.height))
-                    cells = cells[valid]
-                    current_hits = np.zeros_like(last_hits)
-                    current_hits[cells[:, 1], cells[:, 0]] = 1
-                    # A single reflected return should not close a whole
-                    # global route. Confirm planning hits on separate sweeps,
-                    # allowing one cell of scan/pose quantisation. The immediate
-                    # forward and rotation interlocks still check raw returns.
-                    recent = cv2.dilate(last_hits | earlier_hits, hit_neighbourhood)
-                    observed[(current_hits != 0) & (recent != 0)] = stamp
-                    earlier_hits, last_hits = last_hits, current_hits
-                    # Keep confirmed hits briefly through turns and partial occlusion;
-                    # expire passed obstacles quickly so detours stay responsive.
-                    active_hits = stamp - observed <= 0.75
+                    active_hits = memory.planning_hits(memory.update(points, previous, persist=nav_active), previous)
                     if previous_hits is None or not np.array_equal(active_hits, previous_hits):
                         iy, ix = np.nonzero(active_hits)
                         obstacles = self.navigation_grid.with_obstacle_cells(np.column_stack((ix, iy)))
-                        obstacle_boxes = self._extract_obstacles(active_hits, previous)
                         previous_hits = active_hits
+                    # The overlay retains the original full scan range and
+                    # short-lived confirmations, independent of navigation memory.
+                    map_hits = map_history.update(points, previous, stamp)
+                    if previous_map_hits is None or not np.array_equal(map_hits, previous_map_hits):
+                        obstacle_boxes = self._extract_obstacles(map_hits, previous)
+                        previous_map_hits = map_hits
                 else:
                     obstacles = None
                     obstacle_boxes = []
                     previous_hits = None
+                    previous_map_hits = None
                     if previous is None:
-                        observed.fill(-math.inf)
-                        last_hits.fill(0)
-                        earlier_hits.fill(0)
+                        memory.reset()
+                        map_history.reset()
             except Exception as exc:
                 self.report(f'Localization failed: {exc}')
                 previous = None
@@ -605,18 +687,31 @@ class LiveLocalization:
                 obstacles = None
                 obstacle_boxes = []
                 previous_hits = None
-                observed.fill(-math.inf)
-                last_hits.fill(0)
-                earlier_hits.fill(0)
+                previous_map_hits = None
+                memory.reset()
+                map_history.reset()
             previous_sweep = sweep if previous is not None else None
             with self.lock:
+                # Discard an in-flight match if a new reset arrived during it.
+                if self.reset_request is not None:
+                    continue
                 # A cold or reacquired pose must remain valid over successive
                 # fresh local matches before external consumers can move.
                 self.latest = previous if stable_matches >= 3 else None
                 self.latest_grid = obstacles if stable_matches >= 3 else None
                 self.latest_obstacles = obstacle_boxes if stable_matches >= 3 else []
+                if stable_matches >= 3:
+                    recent = ((stamp - memory.observed <= 1.5) &
+                              (self.navigation_grid.cells != '#'))
+                    iy, ix = np.nonzero(recent)
+                    self.latest_observed_points = ((np.column_stack((ix, iy)) + 0.5) *
+                                                   self.navigation_grid.resolution + self.navigation_grid.origin)
+                else:
+                    self.latest_observed_points = np.empty((0, 2))
                 self.latest_quality = ('absolute' if absolute else 'bridged') if (
                     previous is not None and stable_matches >= 3) else 'unavailable'
+                if self.latest is not None:
+                    position_hint = None
             if self.diagnostic_reference and stamp - last_report >= 1:
                 result = 'unavailable' if previous is None else (
                     f'x={previous.x:.3f} y={previous.y:.3f} '
@@ -627,23 +722,27 @@ class LiveLocalization:
     def pose(self):
         with self.lock:
             pose = self.latest
-        if pose is None or self.lidar.scan() is None or not 0 <= time.monotonic() - pose.stamp <= 0.8:
+        if pose is None or self.lidar.scan() is None or not 0 <= time.monotonic() - pose.stamp <= 1.0:
             return None
         return pose
 
     def obstacle_map(self):
         with self.lock:
             pose, grid = self.latest, self.latest_grid
-        if pose is None or self.lidar.scan() is None or not 0 <= time.monotonic() - pose.stamp <= 0.8:
+        if pose is None or self.lidar.scan() is None or not 0 <= time.monotonic() - pose.stamp <= 1.0:
             return None
         return grid
 
     def obstacles(self):
         with self.lock:
             pose, boxes = self.latest, self.latest_obstacles
-        if pose is None or self.lidar.scan() is None or not 0 <= time.monotonic() - pose.stamp <= 0.8:
+        if pose is None or self.lidar.scan() is None or not 0 <= time.monotonic() - pose.stamp <= 1.0:
             return []
         return list(boxes)
+
+    def observed_obstacles(self):
+        with self.lock:
+            return self.latest_observed_points
 
     def _without_self_echoes(self, sweep):
         if not self.self_echoes:
@@ -695,6 +794,19 @@ class LiveLocalization:
         front_arc_close = (longitudinal > 0.0) & (np.hypot(longitudinal, lateral) <= 0.12)
         return not np.any(in_corridor | front_arc_close)
 
+    def radar_sectors(self):
+        sweep = self.lidar.scan()
+        if sweep is None:
+            return {}
+        with self.lock:
+            cached = self.radar_cache
+        if cached is not None and cached[0] is sweep:
+            return cached[1]
+        readings = sector_distances(self._without_self_echoes(sweep).points)
+        with self.lock:
+            self.radar_cache = (sweep, readings)
+        return readings
+
     def direction_clearances(self, pose):
         if self.radius is None:
             return {}
@@ -705,13 +817,13 @@ class LiveLocalization:
         if len(points) < 30:
             return {}
         result = {}
-        for deg in (0, 35, -35, 55, -55, 90, -90, 135, -135, 180):
+        for deg in range(-165, 181, 15):
             bearing = math.radians(deg)
             forward, left = math.cos(bearing), math.sin(bearing)
             longitudinal = points[:, 0] * forward + points[:, 1] * left
             lateral = -points[:, 0] * left + points[:, 1] * forward
             hits = (longitudinal > 0.0) & (np.abs(lateral) <= 0.12)
-            result[deg] = float(min(2.0, longitudinal[hits].min())) if np.any(hits) else 2.0
+            result[deg] = float(min(PlanningObstacleMemory.RANGE_M, longitudinal[hits].min())) if np.any(hits) else PlanningObstacleMemory.RANGE_M
         return result
 
     def rotation_clear(self, pose, speed):

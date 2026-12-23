@@ -252,6 +252,7 @@ class AutonomousTasks:
             if hasattr(self.navigator, 'power_status'):
                 result['power'] = self.navigator.power_status()
             result['map'] = {'mapId': self.navigator.grid.map_id,
+                             'localizationResetAvailable': getattr(self.navigator, 'reset_localization', None) is not None,
                              'localizationQuality': self.navigator.localization_quality() if hasattr(self.navigator, 'localization_quality') else 'unavailable',
                              'pose': pose.status(self.clock()) if pose else None,
                              'obstacles': obstacles}

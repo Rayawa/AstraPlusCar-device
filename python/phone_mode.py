@@ -102,7 +102,19 @@ class PhoneControl:
                         raise PhoneError(503, 'motion_fault', f'底盘通信自检失败，无法解除锁定: {exc}')
                 return {'motionFault': False}
             if kind == 'localization_reset':
+                if 'bootId' in data and data['bootId'] != self.boot_id:
+                    raise PhoneError(409, 'boot_expired', 'Vehicle restarted or bootId is invalid')
+                if 'controlEpoch' in data and (type(data['controlEpoch']) is not int or
+                                                data['controlEpoch'] != self.autonomy.control_epoch):
+                    raise PhoneError(409, 'control_epoch_expired', 'Control epoch changed')
                 seed = None
+                hint = data.get('positionHint')
+                if 'positionHint' in data:
+                    if (not isinstance(hint, dict) or
+                            not all(type(hint.get(k)) in (int, float) and math.isfinite(hint[k]) for k in ('x', 'y')) or
+                            any(k in data for k in ('x', 'y', 'yawDeg'))):
+                        raise PhoneError(400, 'invalid_pose', 'Provide finite positionHint x and y without yaw')
+                    seed = (float(hint['x']), float(hint['y']))
                 if any(k in data for k in ('x', 'y', 'yawDeg')):
                     if not all(type(data.get(k)) in (int, float) and math.isfinite(data[k]) for k in ('x', 'y', 'yawDeg')):
                         raise PhoneError(400, 'invalid_pose', 'x, y and yawDeg must all be finite numbers')
@@ -110,13 +122,17 @@ class PhoneControl:
                 navigator = self.autonomy.navigator
                 if navigator is None or getattr(navigator, 'reset_localization', None) is None:
                     raise PhoneError(503, 'localization_unavailable', 'Localization reset is unavailable')
+                if hint is not None and not navigator.grid.in_bounds(navigator.grid.cell(*seed)):
+                    raise PhoneError(400, 'invalid_pose', 'Position hint is outside the map')
+                self.stop_cutoff = time.monotonic()
+                self.autonomy.control_epoch += 1
                 self.autonomy.cancel(arbiter)
                 self.session = self.active_id = None
                 self.lease_until = 0
                 self.seen = {}
                 arbiter.handle(Command('space', 'phone'))
                 navigator.reset_localization(seed)
-                return {'reset': True}
+                return {'reset': True, 'controlEpoch': self.autonomy.control_epoch}
             if kind == 'autonomy_stop' and data.get('force') is True:
                 stop_id = data.get('stopId')
                 if isinstance(stop_id, str) and stop_id in self.autonomy.stop_results:

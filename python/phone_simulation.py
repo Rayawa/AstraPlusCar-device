@@ -25,6 +25,7 @@ class SimulatedChassis:
         self.stamp = clock()
         self.lock = Lock()
         self.blocked = False
+        self.localization_ready_at = self.stamp
 
     def _advance(self):
         now = self.clock()
@@ -49,6 +50,17 @@ class SimulatedChassis:
         with self.lock:
             self._advance()
             return Pose(self.x, self.y, self.yaw, self.stamp)
+
+    def localized_pose(self):
+        with self.lock:
+            if self.clock() < self.localization_ready_at:
+                return None
+            self._advance()
+            return Pose(self.x, self.y, self.yaw, self.stamp)
+
+    def reset_localization(self, seed=None):
+        with self.lock:
+            self.localization_ready_at = self.clock() + 2.0
 
     def obstacle_clear(self, pose, bearing, speed):
         # Simulated integration and planning already check the entire swept
@@ -140,9 +152,11 @@ def run_simulation(args):
     chassis = SimulatedChassis(grid)
     primary = SimulatedCamera('astra', chassis)
     secondary = SimulatedCamera('orange_pi', chassis)
-    navigator = Navigator(grid, chassis.pose, chassis.obstacle_clear, max_speed_mm_s=350,
+    navigator = Navigator(grid, chassis.localized_pose, chassis.obstacle_clear, max_speed_mm_s=350,
                           patrol_points=((5.8, 2.5), (5.4, 2.1)), detector=SimulatedDetector(),
-                          dynamic_map=chassis.obstacle_map, motion_clear=chassis.motion_clear)
+                          dynamic_map=chassis.obstacle_map, motion_clear=chassis.motion_clear,
+                          reset_localization=chassis.reset_localization,
+                          localization_quality=lambda: 'absolute' if chassis.localized_pose() else 'unavailable')
     with ExitStack() as cleanup:
         first = SnapshotWriter(primary, args.capture_dir)
         second = SnapshotWriter(secondary, args.capture_dir)

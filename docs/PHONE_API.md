@@ -40,15 +40,18 @@ Phone mode starts Astra Plus and, when the USB device is present, the separate O
 - `GET /api/v1/status` additionally reports `cameras.astra`, `cameras.orange_pi`, `modelReady`, `map`, and current `autonomy` and `detection` when available. The original `camera` field is the default source. Each camera has `status`, `frame_time` and `age_ms`.
 - Frame and MJPEG requests accept one `source=astra` or `source=orange_pi`. `POST /api/v1/camera/captures` accepts the same source in its JSON body. Omission uses the default feed. An unknown source returns 400 and an unavailable source returns 503.
 - The prebuilt candidate map is `python/maps/704sdi-final-v1.json`, generated from the Final PLY vertex data with a 5 cm cell size. Rows run from south to north, `.` means observed or reconstructed floor, `#` means occupied, and `?` means unknown. The x/y coordinates are metres, east/north, with yaw in radians, zero east and positive counterclockwise. Unknown space is blocked by the planner. The source includes reconstructed structures and requires field verification of free space and coordinate alignment.
-- `GET /api/v1/status` reports `map: {mapId, pose, obstacles, localizationQuality}`, where a localized pose is `{x, y, yaw, age_ms}` and `pose: null` indicates unavailable localization.
+- `GET /api/v1/status` reports `map: {mapId, pose, obstacles, localizationQuality, localizationResetAvailable}`, where a localized pose is `{x, y, yaw, age_ms}` and `pose: null` indicates unavailable localization.
 
 | Endpoint | JSON request | Success response |
 | --- | --- | --- |
+| `POST /api/v1/localization/reset` | `bootId`, `controlEpoch` (optional for legacy callers), optional `positionHint: {x, y}` or diagnostic seed `x`, `y`, `yawDeg` | `reset: true`, updated `controlEpoch` |
 | `POST /api/v1/autonomy/start` | `bootId`, `controlEpoch`, `operationId`, `kind`, `mapId`, `goal` and optional `speed`, `voiceNavigation` for navigation | `operationId`, `kind`, `state: "running"` (navigation) or `"armed"` (patrol) |
 | `POST /api/v1/autonomy/renew` | `bootId`, `controlEpoch`, `operationId`, optional `speed` and increasing `seq` for navigation | `operationId`, `kind`, `state: "running"` or a terminal state |
 | `POST /api/v1/autonomy/stop` | `bootId`, `operationId`, optional `force: true` and unique `stopId` | `operationId`, `kind`, `state: "stopped"`, `controlEpoch` for force stop |
 
 Map navigation starts in `running` and remains active across WLAN outages. Renewals every 600 ms update the target speed and return state. When `voiceNavigation: true` is specified, the same navigation engine uses a 1.2 s client lease, and the operation returns `voiceNavigation: true`. Status advertises support with `voiceNavigationLease: true`. Voice navigation expires safely when renewals stop and must be requested again after reconnection. Speed zero pauses movement. Patrol starts armed, renews every 400 ms and expires after 1.2 seconds. The manual lease remains 600 ms. Terminal states are `arrived`, `failed` and `stopped`. Manual and automatic motion are mutually exclusive.
+
+Localization reset stops the chassis, cancels active autonomous tasks, invalidates old control sessions and clears the published pose and obstacle memory. With no seed or position hint, it restarts the same global scan matching and confirmation process used at an unseeded cold start. A `positionHint` limits initial global candidates to one metre around the selected map coordinate, searches the full heading range, and uses the same scoring, ambiguity rejection and multiple-scan confirmation. The selected point is never published as a pose. If a valid match cannot be confirmed, retry with a corrected hint or use global reset. The response acknowledges the request; poll `map.pose` until a confirmed fresh pose becomes available. Keep the vehicle stationary while it acquires the pose.
 
 A forced stop cancels all movement, increments the boot-scoped `controlEpoch`, invalidates manual sessions and queued commands, and retires the requested operation ID. Retrying the same `stopId` returns the original acknowledgement. Read `controlEpoch` from status before opening a manual session or starting/renewing an automatic task. An omitted epoch is accepted only at epoch zero. Increasing navigation update sequences ensure a late speed update cannot undo a newer one. A deliberate restart of the vehicle service has a new `bootId` and starts with no task. A lost WLAN stop request can be retried on reconnect, and local collision protection continues independently.
 
@@ -115,6 +118,25 @@ To regenerate the candidate map from the archived Final PLY, run from the worksp
 ```bash
 .venv-rgbd/bin/python AstraPlusCar-device/python/maps/build_room_map.py diagnostics/astra-room-final/room-points.ply
 ```
+
+## Experimental Astra+ depth navigation observations
+
+The optional `depth_assist` object in the existing navigation configuration enables a shadow diagnostic on the normal phone service. Configure it only after measuring the native depth optical frame relative to the vehicle's base frame (forward, left, up, origin at ground level under the localization origin).
+
+| Field | Meaning |
+| --- | --- |
+| `camera_to_base.rotation` | Measured 3 × 3 proper rotation matrix, native depth optical axes (right, down, forward) to vehicle base axes |
+| `camera_to_base.translation_m` | Measured native depth optical origin in base coordinates, in metres |
+| `vehicle_height_m` | Measured collision height above the floor |
+| `depth_fps` | Requested native depth profile, 10, 15 (default), or 30 Hz, subject to device support |
+
+The existing configuration files omit this object. When enabled, one Orbbec pipeline requests the original RGB stream plus native 640 × 480 Y16 depth. It avoids RGB-depth software alignment, samples depth at 320 × 240 and transfers a single requested frame to a separate processing thread. Idle sampling warms the diagnostic at 2 Hz and navigation requests at 5 Hz initially. Native USB depth traffic continues at the selected profile even between requests. No depth frames are added to the HTTP or MJPEG endpoints. Unsupported depth startup falls back to RGB; individual depth extraction errors disable depth publication and RGB continues.
+
+Depth processing uses the SDK intrinsics, distortion, metric depth scale and measured camera transform. It accepts positive evidence within 0.6–2.5 m and the vehicle collision-height range, removes floor and single-cell speckles, and requires confirmation from distinct frames in the metric grid. Compact projected observations wait for delayed lidar pose publication in a bounded eight-observation queue (750 ms maximum retention); pairs exceeding 200 ms of acquisition timestamp skew are rejected. This first phase records diagnostic evidence only; the navigator continues to receive its existing lidar map and clearance inputs. The repeated shadow log reports effective depth FPS, invalid samples, paired and expired observations, peak additional cells in the radar-traversable grid, processing P95, frame age P95, pose-pair skew and publication delay.
+
+The offline depth tests use synthetic ground, a 3.5–6.5 cm low bar and a 14.5–16.5 cm suspended bar. Confirmed depth grid cells are passed to the production occupancy-grid inflation and A* planner. In the synthetic 2 m route, both bars changed a straight path into a 2.323 m detour; floor-only and above-vehicle returns left the path open. On the development Mac, 150 warmed projection/confirmation iterations per synthetic scene measured 0.67–0.78 ms median and 0.75–1.12 ms P95. These measurements exclude live capture and reflect the development host, so vehicle latency and CPU load require measurement.
+
+Before using this evidence to control motion, validate native profile coexistence, capture timestamps, floor and obstacle classification, sustained dual-camera FPS, localization cadence and CPU load against a lidar-only run on the actual vehicle. Depth observations temporarily outside the camera field of view require their own retention and clearance model before live fusion; lidar clearance alone cannot erase a vertical obstacle.
 
 ## SSH start and stop
 

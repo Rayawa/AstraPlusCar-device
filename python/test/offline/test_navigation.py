@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from lidar_localization import LiveLocalization, ScanMatcher
+from lidar_localization import ConfirmedObstacleHits, LiveLocalization, PlanningObstacleMemory, ScanMatcher
 from lidar_probe import ScanPoint, ScanSweep, SweepAssembler
 from live_navigation import live_navigator
 from motion_control import Command, CommandInbox, MotionArbiter
@@ -64,6 +64,36 @@ class NavigationTest(unittest.TestCase):
             if not self.phone.autonomy.busy:
                 break
 
+    def test_localization_reset_stops_and_rejects_old_control_epoch(self):
+        self.navigator.pose_source = self.chassis.localized_pose
+        self.navigator.reset_localization = self.chassis.reset_localization
+        self.assertTrue(self.phone.status()['map']['localizationResetAvailable'])
+        self.start(speed=0)
+        identity = {'bootId': self.phone.boot_id, 'controlEpoch': 0}
+        result = self.phone._process('localization_reset', identity, self.arbiter)
+        self.assertEqual(result, {'reset': True, 'controlEpoch': 1})
+        current = self.phone.status()
+        self.assertIsNone(current['map']['pose'])
+        self.assertFalse(current['moving'])
+        self.assertFalse(current['controlBusy'])
+        self.assertEqual(current['autonomy']['state'], 'stopped')
+        with self.assertRaises(PhoneError):
+            self.phone._process('localization_reset', identity, self.arbiter)
+        with self.assertRaises(PhoneError):
+            self.phone.open_session({'controlEpoch': 0})
+        self.clock.now += 2.1
+        self.assertIsNotNone(self.phone.status()['map']['pose'])
+
+    def test_localization_reset_accepts_position_without_heading(self):
+        with patch.object(self.navigator, 'reset_localization') as reset:
+            identity = {'bootId': self.phone.boot_id, 'controlEpoch': 0}
+            for hint in ({'x': 5.5}, {'x': float('nan'), 'y': 2.5}, {'x': -100, 'y': 2.5}):
+                with self.assertRaises(PhoneError):
+                    self.phone._process('localization_reset', {**identity, 'positionHint': hint}, self.arbiter)
+            reset.assert_not_called()
+            self.phone._process('localization_reset', {**identity, 'positionHint': {'x': 5.5, 'y': 2.5}}, self.arbiter)
+            reset.assert_called_once_with((5.5, 2.5))
+
     def test_theoretical_activity_map_reaches_every_marked_region(self):
         grid = GridMap.load_theoretical(clearance=0.25)
         self.assertFalse(grid.field_validated)
@@ -99,6 +129,13 @@ class NavigationTest(unittest.TestCase):
         blocked = grid.with_obstacle_cells([(30, y) for y in range(26, 33)])
         with self.assertRaises(NavigationError):
             blocked.plan(start, goal, yaw=0)
+        # A blocked doorway still allows approaching it nose-first through
+        # the narrow corridor, even where the circular approximation fails.
+        approach = (1.075, 1.475)
+        frontier = Navigator.plan_navigation_route(blocked, approach, goal, 0, ())
+        self.assertGreater(frontier[-1][0], approach[0] + .15)
+        self.assertLess(frontier[-1][0], 1.525)
+        self.assertTrue(all(blocked.motion_segment_free(a, b) for a, b in zip([approach] + frontier, frontier)))
 
     def test_forward_tracking_arrives_at_all_activity_regions(self):
         grid = GridMap.load_theoretical(clearance=0.25)
@@ -167,6 +204,353 @@ class NavigationTest(unittest.TestCase):
                 self.assertEqual(chassis.velocity, (0, 0, 0))
                 pose = chassis.pose()
                 self.assertLessEqual(math.dist((pose.x, pose.y), goal), .12)
+
+    def test_navigation_keeps_detour_with_rear_blind_sector_and_approaches_closed_door(self):
+        class Planner:
+            def submit(self, fn, *args):
+                result = Future()
+                try:
+                    result.set_result(fn(*args))
+                except Exception as exc:
+                    result.set_exception(exc)
+                return result
+
+        cases = (
+            ('detour', (90, 120), (2., 1.), (2., 3.5), 2.25, 4.25),
+            ('closed-door', (120, 60), (1.5, .5), (1.5, 5.5), 3., 3.),
+        )
+        for name, shape, start, goal, wall_y, wall_end in cases:
+            with self.subTest(course=name):
+                grid = GridMap(name, (0, 0), .05, np.full(shape, '.'), .15)
+                clock = Clock()
+                chassis = SimulatedChassis(grid, initial=(*start, math.pi / 2), clock=clock)
+                wall = np.array([(x, wall_y) for x in np.arange(.025, wall_end, .025)])
+                chassis.set_obstacles(wall)
+                memory = PlanningObstacleMemory(grid, (0., 0.))
+                cached_grid = grid
+                last_scan = -math.inf
+
+                def dynamic_map():
+                    nonlocal cached_grid, last_scan
+                    pose = chassis.pose()
+                    if clock.now - last_scan < .12:
+                        return cached_grid
+                    last_scan = clock.now
+                    cosine, sine = math.cos(pose.yaw), math.sin(pose.yaw)
+                    body = (wall - (pose.x, pose.y)) @ np.array([[cosine, -sine], [sine, cosine]])
+                    visible = np.abs(np.arctan2(body[:, 1], body[:, 0])) < math.radians(100)
+                    hits = memory.update(body[visible], pose, persist=True)
+                    iy, ix = np.nonzero(hits)
+                    cached_grid = grid.with_obstacle_cells(np.column_stack((ix, iy)))
+                    return cached_grid
+
+                def observed_obstacles():
+                    iy, ix = np.nonzero(clock.now - memory.observed <= 1.5)
+                    return (np.column_stack((ix, iy)) + .5) * grid.resolution + grid.origin
+
+                nav = Navigator(grid, chassis.pose, chassis.obstacle_clear, clock=clock,
+                                max_speed_mm_s=250, arrival_tolerance_m=.12, dynamic_map=dynamic_map,
+                                observed_obstacles=observed_obstacles, planner_executor=Planner())
+                arbiter = MotionArbiter(chassis, lambda: None, clock=clock)
+                phone = PhoneControl(CommandInbox(), nav)
+                phone.autonomy.clock = clock
+                phone._process('autonomy_start', {'bootId': phone.boot_id, 'operationId': name,
+                               'kind': 'navigation', 'mapId': grid.map_id,
+                               'goal': {'x': goal[0], 'y': goal[1]}, 'speed': 80}, arbiter)
+                trajectory = []
+                for tick in range(4500):
+                    clock.now += .05
+                    phone.tick(arbiter)
+                    pose = chassis.pose()
+                    trajectory.append((pose.x, pose.y))
+                    if chassis.velocity[0] > 0:
+                        self.assertIn(chassis.velocity[1], (90, 270))
+                    if not phone.autonomy.busy:
+                        break
+                status = phone.status()['autonomy']
+                trace = np.asarray(trajectory)
+                if name == 'detour':
+                    self.assertEqual(status['state'], 'arrived')
+                    before_wall = trace[trace[:, 1] < wall_y]
+                    self.assertGreater(before_wall[:, 0].max(), wall_end)
+                    self.assertGreaterEqual(before_wall[:, 0].min(), start[0] - .1)
+                else:
+                    self.assertEqual(status['state'], 'failed')
+                    self.assertEqual(status['code'], 'path_blocked')
+                    self.assertGreaterEqual(clock.now - 100., 30.)
+                    self.assertGreater(trace[:, 1].max(), wall_y - .6)
+                    self.assertLess(trace[:, 1].max(), wall_y)
+                self.assertEqual(chassis.velocity, (0, 0, 0))
+
+    def test_planning_memory_confirms_local_hits_retains_blind_obstacles_and_clears_open_door(self):
+        grid = GridMap('memory', (0, 0), .05, np.full((160, 160), '.'), .15)
+        memory = PlanningObstacleMemory(grid, (0, 0))
+        near, middle, far = (1.02, 0.), (3.02, 0.), (5.2, 0.)
+        nx, ny = grid.cell(2.02, 1.02)
+        mx, my = grid.cell(4.02, 1.02)
+        fx, fy = grid.cell(6.20, 1.02)
+        points = np.array([near, middle, far])
+        self.assertFalse(memory.update(points, Pose(1., 1.02, 0., 1.), True).any())
+        hits = memory.update(points, Pose(1., 1.02, 0., 1.2), True)
+        self.assertTrue(hits[ny, nx])
+        self.assertTrue(hits[my, mx])
+        self.assertFalse(hits[fy, fx])
+        self.assertFalse(memory.planning_hits(hits, Pose(7.8, 1.02, 0., 2.))[ny, nx])
+        hits = memory.update(np.empty((0, 2)), Pose(2., 1.02, math.pi / 2, 12.), True)
+        self.assertTrue(hits[ny, nx])
+        for index in range(4):
+            hits = memory.update(np.array([[1.4, 0.]]), Pose(1., 1.02, 0., 13. + index * .2), True)
+        self.assertFalse(hits[ny, nx])
+        # A close hit at 0.10 m (< 0.15 m) is retained in blind sectors and
+        # ray-cleared after 4 unobstructed sweeps passing beyond it.
+        cx, cy = grid.cell(1.10, 1.02)
+        close = np.array([[0.10, 0.]])
+        self.assertFalse(memory.update(close, Pose(1., 1.02, 0., 15.), True)[cy, cx])
+        self.assertTrue(memory.update(close, Pose(1., 1.02, 0., 15.2), True)[cy, cx])
+        self.assertTrue(memory.update(np.empty((0, 2)), Pose(1., 1.02, math.pi / 2, 16.), True)[cy, cx])
+        for index in range(4):
+            hits = memory.update(np.array([[1.0, 0.]]), Pose(1., 1.02, 0., 17. + index * .2), True)
+        self.assertFalse(hits[cy, cx])
+
+    def test_obstacle_overlay_retains_full_range_and_original_expiry(self):
+        grid = GridMap('overlay', (0, 0), .05, np.full((160, 160), '.'), .15)
+        overlay = ConfirmedObstacleHits(grid)
+        memory = PlanningObstacleMemory(grid, (0, 0))
+        points = np.array([[1.02, 0.], [6.02, 0.]])
+        near = grid.cell(2.02, 1.02)
+        far = grid.cell(7.02, 1.02)
+        for stamp in (1., 1.2):
+            pose = Pose(1., 1.02, 0., stamp)
+            display = overlay.update(points, pose, stamp)
+            planning = memory.update(points, pose, persist=True)
+        self.assertTrue(display[near[1], near[0]])
+        self.assertTrue(display[far[1], far[0]])
+        self.assertTrue(planning[near[1], near[0]])
+        self.assertFalse(planning[far[1], far[0]])
+        later = Pose(1., 1.02, math.pi / 2, 3.)
+        empty = np.empty((0, 2))
+        self.assertFalse(overlay.update(empty, later, later.stamp).any())
+        self.assertTrue(memory.update(empty, later, persist=True)[near[1], near[0]])
+
+    def test_radar_ring_yellow_speed_and_red_direction_priority(self):
+        grid = GridMap('radar', (0, 0), .05, np.full((100, 100), '.'), .15)
+        cases = (
+            ('yellow', 1000, 350, 480, 90, 140., 0),
+            ('extended-yellow', 1200, 2000, 2000, 90, 160., 0),
+            ('planning-range-only', 3200, 2000, 2000, 90, 200., 0),
+            ('left-red', 1000, 200, 1000, 90, 120., 1),
+            ('right-red', 1000, 1000, 200, 90, 120., -1),
+            ('front-red', 200, 1000, 1000, 90, 120., None),
+            ('two-red', 200, 200, 1000, 270, 100., 0),
+            ('both-sides-red', 1000, 200, 200, 270, 100., 0),
+            ('three-red', 200, 200, 200, 270, 100., 0),
+        )
+        for name, front, left, right, direction, speed, turn_sign in cases:
+            with self.subTest(name=name):
+                clock = Clock()
+                chassis = SimulatedChassis(grid, (2., 2., 0.), clock=clock)
+                radar = {'front_nearest_mm': front, 'sector_270_mm': left, 'sector_90_mm': right}
+                nav = Navigator(grid, chassis.pose, chassis.obstacle_clear, clock=clock, max_speed_mm_s=250,
+                                radar_sectors=lambda: radar, rotation_clear=lambda *_: True)
+                arbiter = MotionArbiter(chassis, lambda: None, clock=clock)
+                nav.prepare('navigation', (4., 2.))
+                clock.now += .05
+                state, moving = nav.step(arbiter, 80)
+                self.assertEqual((state, moving), ('running', True))
+                actual_speed, actual_direction, angular = chassis.velocity
+                self.assertAlmostEqual(actual_speed, speed, places=1)
+                self.assertEqual(actual_direction, direction)
+                if turn_sign is None:
+                    self.assertNotEqual(angular, 0)
+                elif turn_sign:
+                    self.assertGreater(angular * turn_sign, 0)
+                else:
+                    self.assertEqual(angular, 0)
+
+    def test_radar_ring_falls_back_to_turn_then_pure_side_motion_and_respects_reverse_clearance(self):
+        grid = GridMap('radar', (0, 0), .05, np.full((100, 100), '.'), .15)
+        clock = Clock()
+        chassis = SimulatedChassis(grid, (2., 2., 0.), clock=clock)
+        radar = {'front_nearest_mm': 200, 'sector_270_mm': 1000, 'sector_90_mm': 1000}
+        nav = Navigator(grid, chassis.pose, lambda _p, b, _s: abs(b) >= math.radians(15),
+                        clock=clock, max_speed_mm_s=250, radar_sectors=lambda: radar, rotation_clear=lambda *_: True)
+        arbiter = MotionArbiter(chassis, lambda: None, clock=clock)
+        nav.prepare('navigation', (4., 2.))
+        self.assertEqual(nav.step(arbiter, 80), ('running', True))
+        self.assertEqual(chassis.velocity[0], 0)
+        self.assertEqual(chassis.velocity[1], 90)
+        self.assertNotEqual(chassis.velocity[2], 0)
+        radar['sector_270_mm'] = 200
+        nav.obstacle_clear = lambda _p, b, _s: abs(b) < 2.5
+        mode, bearing = nav._choose_escape(grid, chassis.pose(), 0)
+        self.assertEqual(mode, 'turn')
+        self.assertLess(bearing, -math.radians(30))
+        nav.rotation_clear = lambda *_: False
+        nav.obstacle_clear = lambda _p, b, _s: math.isclose(b, -math.pi / 2)
+        self.assertEqual(nav._choose_escape(grid, chassis.pose(), 0), ('strafe', -math.pi / 2))
+        radar['sector_90_mm'] = 200
+        self.assertIsNone(nav._choose_escape(grid, chassis.pose(), 0))
+
+    def test_red_range_inflated_halo_curve_strafe_fallback_and_post_turn_exit(self):
+        # Inflated-halo side obstacle at 0.15 m (inside footprint halo) still curves away.
+        rows = np.full((80, 80), '.')
+        grid = GridMap('halo', (0, 0), .05, rows, .195,
+                       center_mask=rows == '.', footprint=(.155, .12))
+        ox, oy = grid.cell(2.0, 2.15)
+        obstructed = grid.with_obstacle_cells(np.array([[ox, oy]]))
+        clock = Clock()
+        chassis = SimulatedChassis(grid, (2.0, 2.0, 0.0), clock=clock)
+        radar = {'front_nearest_mm': 1000, 'sector_270_mm': 150, 'sector_90_mm': 1000}
+        nav = Navigator(grid, chassis.pose, lambda _p, b, _s: b < math.radians(60),
+                        clock=clock, max_speed_mm_s=200, dynamic_map=lambda: obstructed,
+                        radar_sectors=lambda: radar, rotation_clear=lambda *_: True)
+        arbiter = MotionArbiter(chassis, lambda: None, clock=clock)
+        nav.prepare('navigation', (3.5, 2.0))
+        self.assertFalse(obstructed.footprint_clear((2.0, 2.0), 0.0))
+        clock.now += .05
+        state, moving = nav.step(arbiter, 80)
+        self.assertEqual((state, moving), ('running', True))
+        self.assertGreater(chassis.velocity[0], 0)
+        self.assertEqual(chassis.velocity[1], 90)
+        self.assertGreater(chassis.velocity[2], 0)
+        # Post-turn replan_required=True with side red obstacle drives out via curve
+        # instead of spinning in wait_for_route('Replanning').
+        nav.replan_required = True
+        nav.pending_plan = None
+        clock.now += .05
+        state, moving = nav.step(arbiter, 80)
+        self.assertEqual((state, moving), ('running', True))
+        self.assertGreater(chassis.velocity[0], 0)
+        self.assertEqual(chassis.velocity[1], 90)
+        self.assertGreater(chassis.velocity[2], 0)
+        self.assertIsNone(nav.escape_mode)
+        # len(red) == 1, can_turn == True, _escape_turn returns None, can_back == False
+        # must fall back to pure +/-90 deg strafe instead of returning None.
+        radar_front = {'front_nearest_mm': 150, 'sector_270_mm': 1000, 'sector_90_mm': 1000}
+        nav.radar_sectors = lambda: radar_front
+        nav.rotation_clear = lambda *_: True
+        nav.obstacle_clear = lambda _p, b, _s: math.isclose(b, -math.pi / 2)
+        nav._escape_turn = lambda *args, **kwargs: None
+        self.assertEqual(nav._choose_escape(obstructed, chassis.pose(), 0), ('strafe', -math.pi / 2))
+
+    def test_lidar_scan_freshness_uses_completion_stamp_and_small_recovery_reuses_clear_path(self):
+        from lidar_probe import LidarService
+        service = LidarService('unused', 'unused', 115200, lambda _: None)
+        now = time.monotonic()
+        points = tuple(ScanPoint(float(a), 1000.0, 10) for a in range(0, 360, 5))
+        # Sweep started 0.70 s ago but finished 0.50 s ago must stay valid.
+        fresh_sweep = ScanSweep(points, now - 0.70, now - 0.50)
+        service.publish_scan(fresh_sweep)
+        self.assertIs(service.scan(), fresh_sweep)
+        # Sweep finished > 0.85 s ago must expire.
+        stale_sweep = ScanSweep(points, now - 1.05, now - 0.85)
+        service.publish_scan(stale_sweep)
+        self.assertIsNone(service.scan())
+        # Small continuous recovery (0.15 m) along a still-clear path resumes driving directly.
+        grid = GridMap('recover', (0, 0), .05, np.full((80, 80), '.'), .15)
+        clock = Clock()
+        current = [Pose(1.0, 2.0, 0.0, clock.now)]
+        nav = Navigator(grid, lambda: current[0], lambda *_: True, clock=clock,
+                        max_speed_mm_s=200, rotation_clear=lambda *_: True)
+        chassis = SimulatedChassis(grid, (1.0, 2.0, 0.0), clock=clock)
+        arbiter = MotionArbiter(chassis, lambda: None, clock=clock)
+        nav.prepare('navigation', (3.0, 2.0))
+        clock.now += 0.05
+        current[0] = None
+        self.assertEqual(nav.step(arbiter, 80), ('running', False))
+        self.assertIsNotNone(nav.localization_lost_since)
+        clock.now += 0.15
+        current[0] = Pose(1.15, 2.0, 0.0, clock.now)
+        state, moving = nav.step(arbiter, 80)
+        self.assertEqual((state, moving), ('running', True))
+        self.assertIsNone(nav.localization_lost_since)
+        self.assertFalse(nav.replan_required)
+        self.assertGreater(chassis.velocity[0], 0)
+
+    def test_halo_escape_segment_and_repeated_identical_replan_break_deadlock(self):
+        rows = np.full((80, 80), '.')
+        grid = GridMap('halo-exit', (0, 0), .05, rows, .195,
+                       center_mask=rows == '.', footprint=(.155, .12))
+        ox, oy = grid.cell(2.0, 2.15)
+        obstructed = grid.with_obstacle_cells(np.array([[ox, oy]]))
+        clock = Clock()
+        chassis = SimulatedChassis(grid, (2.0, 2.0, 0.0), clock=clock)
+        nav = Navigator(grid, chassis.pose, lambda *_: True, clock=clock,
+                        max_speed_mm_s=200, dynamic_map=lambda: obstructed,
+                        rotation_clear=lambda *_: True)
+        arbiter = MotionArbiter(chassis, lambda: None, clock=clock)
+        nav.prepare('navigation', (3.5, 2.0))
+        nav.path = [(2.2, 1.8), (3.5, 2.0)]
+        self.assertFalse(obstructed.footprint_clear((2.0, 2.0), 0.0))
+        clock.now += 0.05
+        state, moving = nav.step(arbiter, 80)
+        self.assertEqual((state, moving), ('running', True))
+        self.assertNotEqual(chassis.velocity[2], 0)
+        self.assertIsNone(nav.escape_mode)
+        self.assertNotEqual(nav.status_message, '前方遇障，等待通行')
+        # Repeated identical blocked replans escalate to _choose_escape().
+        nav.path = [(2.2, 1.8), (3.5, 2.0)]
+        nav.replan_required = False
+        nav.pending_plan = None
+        same_path = list(nav.path)
+        nav._route_planner = lambda: (lambda *_args: same_path)
+        nav.obstacle_clear = lambda _p, b, _s: b < -0.5 or abs(b) < 0.1
+        nav.next_replan = 0.0
+        nav.wait_for_route(arbiter, obstructed, (2.0, 2.0), 'Planned path blocked', speed=80)
+        self.assertEqual(nav.repeated_blocked_replans, 1)
+        clock.now += 0.5
+        nav.wait_for_route(arbiter, obstructed, (2.0, 2.0), 'Planned path blocked', speed=80)
+        self.assertEqual(nav.repeated_blocked_replans, 2)
+        clock.now += 0.5
+        state, moving = nav.wait_for_route(arbiter, obstructed, (2.0, 2.0), 'Planned path blocked', speed=80)
+        self.assertEqual((state, moving), ('running', True))
+        self.assertIsNotNone(nav.escape_mode)
+
+    def test_linger_watchdog_warns_at_15s_interrupts_at_30s_and_ignores_pause(self):
+        grid = GridMap('linger', (0, 0), .05, np.full((100, 100), '.'), .15)
+        clock = Clock()
+        current = [Pose(1.0, 2.0, 0.0, clock.now)]
+        chassis = SimulatedChassis(grid, (1.0, 2.0, 0.0), clock=clock)
+        arbiter = MotionArbiter(chassis, lambda: None, clock=clock)
+        nav = Navigator(grid, lambda: current[0], lambda *_: False, clock=clock,
+                        max_speed_mm_s=200, rotation_clear=lambda *_: False)
+        nav.prepare('navigation', (4.0, 2.0))
+        # Deliberate speed=0 pause for 35 s must never trigger linger abort.
+        for _ in range(35):
+            clock.now += 1.0
+            current[0] = Pose(1.0, 2.0, 0.0, clock.now)
+            self.assertEqual(nav.step(arbiter, 0), ('running', False))
+        # Active hovering warns at >= 15 s.
+        clock.now += 15.1
+        current[0] = Pose(1.1, 2.0, 0.0, clock.now)
+        nav.step(arbiter, 80)
+        self.assertEqual(nav.status_message, '局部受阻，正在持续尝试绕行脱困')
+        # Detour travel >= 0.65 m (in continuous pose steps) resets the 30 s timer.
+        clock.now += 2.5
+        current[0] = Pose(1.0, 2.40, 0.0, clock.now)
+        nav.step(arbiter, 80)
+        clock.now += 2.5
+        current[0] = Pose(1.0, 2.75, 0.0, clock.now)
+        nav.step(arbiter, 80)
+        self.assertNotEqual(nav.status_message, '局部受阻，正在持续尝试绕行脱困')
+        # Staying in place with no mapped obstacles raises navigation_stuck after 30 s.
+        clock.now += 15.1
+        current[0] = Pose(1.0, 2.75, 0.0, clock.now)
+        nav.step(arbiter, 80)
+        self.assertEqual(nav.status_message, '局部受阻，正在持续尝试绕行脱困')
+        clock.now += 15.1
+        current[0] = Pose(1.0, 2.75, 0.0, clock.now)
+        with self.assertRaises(NavigationError) as ctx:
+            nav.step(arbiter, 80)
+        self.assertEqual(ctx.exception.code, 'navigation_stuck')
+        # With nearby observed obstacle, raises path_blocked after 30 s.
+        nav.prepare('navigation', (4.0, 2.0))
+        nav.observed_obstacles = lambda: np.array([[1.4, 2.75]])
+        clock.now += 30.2
+        current[0] = Pose(1.0, 2.75, 0.0, clock.now)
+        with self.assertRaises(NavigationError) as ctx:
+            nav.step(arbiter, 80)
+        self.assertEqual(ctx.exception.code, 'path_blocked')
 
     def test_real_map_planner_and_arrival(self):
         self.assertEqual(self.grid.map_id, '704sdi-final-v1')
@@ -407,6 +791,9 @@ class NavigationTest(unittest.TestCase):
         with ProcessPoolExecutor(max_workers=1, mp_context=get_context('spawn')) as planner:
             result = planner.submit(Navigator.plan_route, self.grid, (5.5, 2.5), (6.0, 2.5), 0)
             self.assertEqual(result.result(timeout=5)[-1], (6.0, 2.5))
+            preferred = ((5.7, 2.5), (6.0, 2.5))
+            detour = planner.submit(Navigator.plan_navigation_route, self.grid, (5.5, 2.5), (6.0, 2.5), 0, preferred)
+            self.assertEqual(detour.result(timeout=5), list(preferred))
             invalid = planner.submit(Navigator.plan_route, self.grid, (5.5, 2.5), (20, 20), 0)
             with self.assertRaises(NavigationError) as context:
                 invalid.result(timeout=5)
@@ -713,6 +1100,36 @@ class LocalizationTest(unittest.TestCase):
             time.sleep(0.02)
         self.assertIsNotNone(localization.pose())
 
+        # A new unseeded reset must discard the previously confirmed pose and
+        # acquire another global hypothesis from fresh scans at the new site.
+        localization.reset()
+        self.assertIsNone(localization.pose())
+        self.assertIsNone(localization.obstacle_map())
+        deadline = time.monotonic() + 4
+        while localization.pose() is None and time.monotonic() < deadline:
+            lidar.latest = scan_at(5.4, 2.1, 0.3)
+            time.sleep(0.15)
+        pose = localization.pose()
+        self.assertIsNotNone(pose)
+        self.assertLess(math.dist((pose.x, pose.y), (5.4, 2.1)), 0.15)
+
+        # With only a rough map point, search all headings and still confirm
+        # the scan-matched position rather than publishing the selected point.
+        localization.reset((5.4, 2.2))
+        self.assertIsNone(localization.pose())
+        for _ in range(3):
+            lidar.latest = scan_at(5.8, 2.5, -2.1)
+            time.sleep(0.15)
+            self.assertIsNone(localization.pose())
+        deadline = time.monotonic() + 4
+        while localization.pose() is None and time.monotonic() < deadline:
+            lidar.latest = scan_at(5.8, 2.5, -2.1)
+            time.sleep(0.15)
+        pose = localization.pose()
+        self.assertIsNotNone(pose)
+        self.assertLess(math.dist((pose.x, pose.y), (5.8, 2.5)), 0.15)
+        self.assertLess(abs(math.atan2(math.sin(pose.yaw + 2.1), math.cos(pose.yaw + 2.1))), 0.15)
+
     def test_navigation_inertial_bridge_survives_heavy_obstacle_occlusion_without_teleport(self):
         grid = GridMap.load(clearance=0)
         matcher = ScanMatcher(grid)
@@ -856,6 +1273,10 @@ class LocalizationTest(unittest.TestCase):
         clear = tuple(ScanPoint(angle, 1000, 10) for angle in range(0, 360, 5))
         # Obstacle at 0.14 m on robot LEFT (lidar 270 deg -> robot +y = +pi/2).
         lidar.latest = ScanSweep((*clear, ScanPoint(270, 140, 10)), pose.stamp - 0.1, pose.stamp)
+        sectors = localization.radar_sectors()
+        self.assertEqual(sectors['sector_270_mm'], 140)
+        self.assertEqual(sectors['front_nearest_mm'], 1000)
+        self.assertEqual(sectors['sector_90_mm'], 1000)
         self.assertFalse(localization.obstacle_clear(pose, math.pi / 2, 50))
         self.assertTrue(localization.obstacle_clear(pose, -math.pi / 2, 50))
         self.assertTrue(localization.obstacle_clear(pose, math.pi, 50))
@@ -872,8 +1293,12 @@ class LocalizationTest(unittest.TestCase):
         self.assertAlmostEqual(profile[0], 0.14, places=2)
         self.assertAlmostEqual(profile[-90], 1.0, places=2)
         self.assertAlmostEqual(profile[180], 1.0, places=2)
+        # Calibrated self-echoes inside 270 deg +/- 30 deg are filtered out of radar_sectors().
+        filtered = LiveLocalization(lidar, matcher, 0.19, 200, 0.06, self_echoes=((265, 275, 80, 180),))
+        lidar.latest = ScanSweep((*clear, ScanPoint(270, 140, 10)), pose.stamp - 0.1, pose.stamp)
+        self.assertEqual(filtered.radar_sectors()['sector_270_mm'], 1000)
 
-    def test_one_sided_obstacle_triggers_mecanum_strafe_escape(self):
+    def test_one_sided_obstacle_prefers_rotation_over_strafe(self):
         grid = GridMap('test', (0, 0), 0.1, ['.' * 40 for _ in range(40)], clearance=0.1)
         now = [10.0]
         pose = Pose(1.5, 2.0, 0.0, 10.0)
@@ -899,7 +1324,7 @@ class LocalizationTest(unittest.TestCase):
             clock=lambda: now[0],
             max_speed_mm_s=200,
             rotation_clear=lambda *_: True,
-            clearance_profile=lambda _: {-90: 1.2, -55: 0.9, -35: 0.9, 0: 0.11, 90: 0.16},
+            clearance_profile=lambda _: {-90: 1.2, -60: 0.9, -30: 0.9, 0: 0.11, 90: 0.16},
         )
         nav.prepare('navigation', (3.0, 2.0))
         now[0] = 10.05
@@ -907,9 +1332,15 @@ class LocalizationTest(unittest.TestCase):
         self.assertEqual((state, moving), ('running', True))
         self.assertTrue(commands)
         speed, direction, angular = commands[-1]
-        self.assertGreater(speed, 0)
-        self.assertIn(direction, (125.0, 145.0, 180.0))
-        self.assertEqual(angular, 0)
+        self.assertEqual(speed, 0)
+        self.assertEqual(direction, 90)
+        self.assertGreater(angular, 0)
+        self.assertEqual(nav.escape_mode, 'turn')
+        # When rotation and reverse are both unavailable, pure side motion
+        # remains the last available escape. No diagonal command is selected.
+        nav.rotation_clear = lambda *_: False
+        nav.obstacle_clear = lambda _p, bearing, _speed: math.isclose(bearing, math.pi / 2)
+        self.assertEqual(nav._choose_escape(grid, pose, 0), ('strafe', math.pi / 2))
 
     def test_front_wall_triggers_backoff_then_turn_retry(self):
         grid = GridMap('test', (0, 0), 0.1, ['.' * 40 for _ in range(40)], clearance=0.1)
@@ -927,8 +1358,8 @@ class LocalizationTest(unittest.TestCase):
             def stop(self):
                 commands.append((0, 0, 0))
 
-        def rear_only(_p, bearing, _speed):
-            return abs(bearing) > 2.5
+        def rear_only(p, bearing, _speed):
+            return abs(bearing) > 2.5 or (p.x < 1.8 and math.isclose(bearing, math.radians(60)))
 
         nav = Navigator(
             grid,
@@ -954,9 +1385,10 @@ class LocalizationTest(unittest.TestCase):
         self.assertEqual(nav.escape_mode, 'turn')
         self.assertEqual(commands[-1][0], 0)
         self.assertNotEqual(commands[-1][2], 0)
-        # Complete turn >= 40 deg -> stops and requests replan.
+        # Turn follows the newly available 60-degree direction after reversing.
+        self.assertAlmostEqual(nav.escape_target_yaw, math.radians(60))
         now[0] = 11.4
-        current[0] = Pose(1.74, 2.0, math.radians(45), now[0])
+        current[0] = Pose(1.74, 2.0, math.radians(60), now[0])
         state, moving = nav.step(Arbiter(), 80)
         self.assertEqual((state, moving), ('running', False))
         self.assertIsNone(nav.escape_mode)

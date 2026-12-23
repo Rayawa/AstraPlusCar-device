@@ -24,9 +24,10 @@ class PhoneModesHttpTest(unittest.TestCase):
         grid = GridMap.load_theoretical()
         chassis = SimulatedChassis(grid)
         first, second = (SimulatedCamera(source, chassis) for source in ('astra', 'orange_pi'))
-        navigator = Navigator(grid, chassis.pose, chassis.obstacle_clear, max_speed_mm_s=350,
+        navigator = Navigator(grid, chassis.localized_pose, chassis.obstacle_clear, max_speed_mm_s=350,
                               patrol_points=((5.8, 2.5), (5.4, 2.1)), detector=SimulatedDetector(),
-                              dynamic_map=chassis.obstacle_map, motion_clear=chassis.motion_clear)
+                              dynamic_map=chassis.obstacle_map, motion_clear=chassis.motion_clear,
+                              reset_localization=chassis.reset_localization)
         with TemporaryDirectory() as directory, ExitStack() as cleanup:
             snapshots, secondary = (SnapshotWriter(camera, directory, lambda _: None) for camera in (first, second))
             for writer in (snapshots, secondary):
@@ -143,6 +144,24 @@ class PhoneModesHttpTest(unittest.TestCase):
                                                 'goal': {'x': 5.4, 'y': 2.1}})
             self.assertEqual(error.exception.code, 409)
             self.assertIn('sessionId', post('/api/v1/control/session', {}))
+
+            position_reset = {'bootId': current['bootId'], 'controlEpoch': 0,
+                              'positionHint': {'x': 5.5, 'y': 2.5}}
+            self.assertTrue(status()['map']['localizationResetAvailable'])
+            for reset_body in (position_reset, {'bootId': current['bootId'], 'controlEpoch': 1}):
+                reset = post('/api/v1/localization/reset', reset_body)
+                self.assertTrue(reset['reset'])
+                self.assertEqual(reset['controlEpoch'], reset_body['controlEpoch'] + 1)
+                current = status()
+                self.assertIsNone(current['map']['pose'])
+                self.assertFalse(current['moving'])
+                self.assertFalse(current['controlBusy'])
+                with request('/api/v1/camera/frame.jpg?source=astra') as response:
+                    self.assertEqual(response.status, 200)
+                deadline = time.monotonic() + 3
+                while status()['map']['pose'] is None and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertIsNotNone(status()['map']['pose'])
 
             def disconnected_camera():
                 raise RuntimeError('simulated USB camera disconnected')

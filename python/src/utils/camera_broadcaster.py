@@ -20,6 +20,11 @@ class CameraBroadcaster:
         self.fps = camera_info.get('fps', 30)
         self.jpeg_only = camera_info.get('jpeg_only', False)
         self.usb_device = camera_info.get('usb_device')
+        self.depth_fps = camera_info.get('depth_fps')
+        self.depth_mailbox = None
+        if self.depth_fps is not None:
+            from depth_assist import DepthMailbox
+            self.depth_mailbox = DepthMailbox()
         self.jpeg_length = Value('i', 0, lock=False)
         self.stop_sign = Value(c_bool, False)
         self.frame_lock = Lock()
@@ -34,6 +39,8 @@ class CameraBroadcaster:
         pipeline = None
         sender = None
         exposure_priority = None
+        depth_params = None
+        depth_enabled = self.depth_mailbox is not None
         try:
             if self.usb_device:
                 from usb_camera import usb_frames
@@ -55,7 +62,15 @@ class CameraBroadcaster:
                 from astra_camera import (frame_to_jpeg, prefer_color_frame_rate,
                                           restore_color_exposure_priority)
 
-            pipeline, profile = open_color_pipeline(self.width, self.height, self.fps)
+            if depth_enabled:
+                try:
+                    pipeline, profile = open_color_pipeline(
+                        self.width, self.height, self.fps, depth_fps=self.depth_fps)
+                except Exception:
+                    depth_enabled = False
+                    log.exception('Depth profile unavailable; opening the normal RGB stream')
+            if not depth_enabled:
+                pipeline, profile = open_color_pipeline(self.width, self.height, self.fps)
             if self.jpeg_only:
                 try:
                     exposure_priority = prefer_color_frame_rate(pipeline)
@@ -69,9 +84,21 @@ class CameraBroadcaster:
 
             while not self.stop_sign.value:
                 frames = pipeline.wait_for_frames(200)
+                received_at = time.monotonic()
                 color_frame = frames.get_color_frame() if frames is not None else None
                 if self.jpeg_only and color_frame is not None:
                     last_frame = self.publish_jpeg(sender, frame_to_jpeg(color_frame))
+                if depth_enabled and frames is not None and self.depth_mailbox.requested.is_set():
+                    try:
+                        depth_frame = frames.get_depth_frame()
+                        if depth_frame is not None:
+                            if depth_params is None:
+                                depth_params = pipeline.get_camera_param()
+                            self.depth_mailbox.publish(depth_frame, depth_params, received_at)
+                    except Exception:
+                        depth_enabled = False
+                        log.exception('Depth shadow capture disabled; RGB capture continues')
+                if self.jpeg_only and color_frame is not None:
                     continue
                 image = frame_to_bgr_image(color_frame) if color_frame is not None else None
                 if image is None:

@@ -160,6 +160,14 @@ def run(args):
         camera_info = dict(CAMERA_INFO)
         if phone_mode:
             camera_info.update(width=1280, height=720, fps=30, jpeg_only=True)
+        if args.mode == 'phone' and args.navigation_config:
+            from depth_assist import depth_settings
+            try:
+                settings = depth_settings(args.navigation_config)
+                if settings is not None:
+                    camera_info['depth_fps'] = settings.fps
+            except Exception:
+                log.exception('Depth assist configuration unavailable; retaining existing RGB capture')
         if args.mode == 'scan':
             from usb_camera import DEFAULT_WEBCAM
 

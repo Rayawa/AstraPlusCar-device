@@ -128,6 +128,15 @@ class PhoneHttpTest(unittest.TestCase):
         self.assertEqual(handler.server.control.submit.call_args.args[0], 'command')
         self.assertIn(b'"accepted": true', handler.wfile.getvalue())
 
+    def test_localization_reset_route_forwards_position_hint(self):
+        handler = self.handler('/api/v1/localization/reset',
+                               b'{"bootId":"test","controlEpoch":0,"positionHint":{"x":5.5,"y":2.5}}')
+        handler.server.control.submit.return_value = {'reset': True, 'controlEpoch': 1}
+        handler.do_POST()
+        handler.server.control.submit.assert_called_once_with('localization_reset', {
+            'bootId': 'test', 'controlEpoch': 0, 'positionHint': {'x': 5.5, 'y': 2.5}})
+        self.assertIn(b'"reset": true', handler.wfile.getvalue())
+
     def test_capture_download_is_limited_to_saved_jpeg(self):
         with TemporaryDirectory() as directory:
             Path(directory, 'capture.jpg').write_bytes(b'jpeg-data')

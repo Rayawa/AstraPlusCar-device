@@ -13,6 +13,11 @@ import numpy as np
 MAP_ID = '704sdi-final-v1'
 DEFAULT_MAP = Path(__file__).resolve().parent / 'maps' / (MAP_ID + '.json')
 ACTIVITY_MAP = DEFAULT_MAP.with_name('room_activity.json')
+LOCAL_PLANNING_RANGE_M = 5.0
+NEAR_BLOCKAGE_RANGE_M = 1.5
+RADAR_DANGER_MM = 200
+RADAR_WARNING_MM = 500
+NAVIGATION_CAUTION_MM = 1500
 
 
 class NavigationError(Exception):
@@ -159,9 +164,9 @@ class GridMap:
     def free(self, cell):
         return self.in_bounds(cell) and bool(self.traversable[cell[1], cell[0]])
 
-    def plan(self, start, goal, yaw=None):
+    def plan(self, start, goal, yaw=None, preferred_heading=None):
         try:
-            return self._plan_circular(start, goal)
+            return self._plan_circular(start, goal, preferred_heading=preferred_heading)
         except NavigationError:
             if self.footprint is None:
                 raise
@@ -191,7 +196,7 @@ class GridMap:
                     queue.append((nxt, depth + 1))
         return None
 
-    def _plan_circular(self, start, goal):
+    def _plan_circular(self, start, goal, partial=False, preferred_heading=None):
         source, target = self.cell(*start), self.cell(*goal)
         prefix = []
         if not self.free(source):
@@ -201,17 +206,33 @@ class GridMap:
             prefix = [self.center(escaped)]
             source = escaped
             start = prefix[0]
-        if not self.free(target):
+        if not self.free(target) and not partial:
             raise NavigationError(409, 'goal_unreachable', 'Destination lacks navigable clearance')
         if self.preferred_segment(start, goal):
             return prefix + [tuple(goal)]
         pending = [(math.dist(source, target), 0, source)]
         previous = {source: None}
         cost = {source: 0}
+        heading_cost = None
+        if preferred_heading is not None:
+            # A newly observed obstacle can extend a wall farther than the
+            # first scan revealed. Prefer extending the selected detour on
+            # its current side over immediately turning back across it.
+            yy, xx = np.indices(self.cells.shape)
+            dx = (xx - source[0]) * self.resolution
+            dy = (yy - source[1]) * self.resolution
+            along = dx * math.cos(preferred_heading) + dy * math.sin(preferred_heading)
+            heading_cost = 2.5 * np.clip(-along / 0.5, 0, 1) * np.clip(2.0 - np.hypot(dx, dy), 0, 1)
+        best = source
+        best_distance = math.dist(start, goal)
         while pending:
             _, current_cost, current = heappop(pending)
             if current_cost != cost[current]:
                 continue
+            if partial:
+                distance = math.dist(self.center(current), goal)
+                if distance < best_distance:
+                    best, best_distance = current, distance
             if current == target:
                 path = []
                 while current != source:
@@ -225,11 +246,20 @@ class GridMap:
                 adjacent = (x + dx, y + dy)
                 if not self.free(adjacent) or (dx and dy and (not self.free((x + dx, y)) or not self.free((x, y + dy)))):
                     continue
-                candidate = current_cost + math.hypot(dx, dy) * float(self.path_cost[adjacent[1], adjacent[0]])
+                weight = float(self.path_cost[adjacent[1], adjacent[0]])
+                if heading_cost is not None:
+                    weight += float(heading_cost[adjacent[1], adjacent[0]])
+                candidate = current_cost + math.hypot(dx, dy) * weight
                 if candidate < cost.get(adjacent, math.inf):
                     previous[adjacent] = current
                     cost[adjacent] = candidate
                     heappush(pending, (candidate + math.dist(adjacent, target), candidate, adjacent))
+        if partial and best != source and math.dist(start, goal) - best_distance >= 0.08:
+            path = []
+            while best != source:
+                path.append(self.center(best))
+                best = previous[best]
+            return prefix + list(reversed(path))
         raise NavigationError(409, 'goal_unreachable', 'No traversable route to destination')
 
     def allowed_center(self, cell):
@@ -262,14 +292,14 @@ class GridMap:
             return self.free(self.cell(*start))
         return self._swept_clear(start, math.hypot(dx, dy), math.atan2(dy, dx))
 
-    def _plan_footprint(self, start, goal, yaw):
+    def _plan_footprint(self, start, goal, yaw, partial=False):
         """Search heading-aware grid states for a narrow passage.
 
         Translation uses the measured rectangle, turns still require the
         original circular clearance. The vehicle always advances nose-first.
         """
         source, target = self.cell(*start), self.cell(*goal)
-        if not self.allowed_center(source) or not self.allowed_center(target):
+        if not self.allowed_center(source) or (not partial and not self.allowed_center(target)):
             raise NavigationError(409, 'goal_unreachable', 'Start or destination is outside the activity polygon')
         direction_to_goal = math.atan2(goal[1] - start[1], goal[0] - start[0])
         aligned_to_goal = yaw is not None and abs((direction_to_goal - yaw + math.pi) % (2 * math.pi) - math.pi) <= math.radians(12)
@@ -304,10 +334,10 @@ class GridMap:
         def fits(cell, direction):
             return self.in_bounds(cell) and bool(masks[direction][cell[1], cell[0]])
 
-        if not any(fits(target, direction) for direction in range(len(directions))):
+        if not partial and not any(fits(target, direction) for direction in range(len(directions))):
             raise NavigationError(409, 'goal_unreachable', 'Destination lacks rectangular footprint clearance')
         _, components = cv2.connectedComponents(np.logical_or.reduce(masks).astype(np.uint8), connectivity=8)
-        if not components[source[1], source[0]] or components[source[1], source[0]] != components[target[1], target[0]]:
+        if not components[source[1], source[0]] or (not partial and components[source[1], source[0]] != components[target[1], target[0]]):
             raise NavigationError(409, 'goal_unreachable', 'No connected rectangular footprint corridor')
 
         pending, previous, costs = [], {}, {}
@@ -318,19 +348,27 @@ class GridMap:
                 previous[state] = None
                 costs[state] = 0.0
                 heappush(pending, (math.dist(source, target), 0.0, state))
+        def route_to(state):
+            route = []
+            while previous[state] is not None:
+                route.append(state)
+                state = previous[state]
+            route.reverse()
+            return [self.center(step[:2]) for index, step in enumerate(route)
+                    if index == len(route) - 1 or step[2] != route[index + 1][2]]
+
+        best, best_distance = None, math.dist(start, goal)
         while pending:
             _, cost, state = heappop(pending)
             if cost != costs[state]:
                 continue
             x, y, heading = state
+            if partial:
+                distance = math.dist(self.center((x, y)), goal)
+                if distance < best_distance:
+                    best, best_distance = state, distance
             if (x, y) == target:
-                route = []
-                while previous[state] is not None:
-                    route.append(state)
-                    state = previous[state]
-                route.reverse()
-                path = [self.center(step[:2]) for index, step in enumerate(route)
-                        if index == len(route) - 1 or step[2] != route[index + 1][2]]
+                path = route_to(state)
                 if not path:
                     if yaw is not None and self.footprint_clear(start, yaw):
                         return [tuple(goal)]
@@ -344,6 +382,8 @@ class GridMap:
                 if direction != heading and not self.free((x, y)):
                     continue
                 adjacent = (x + dx, y + dy)
+                if partial and math.dist(adjacent, source) * self.resolution > NEAR_BLOCKAGE_RANGE_M:
+                    continue
                 if not fits((x, y), direction) or not fits(adjacent, direction):
                     continue
                 if any(not fits((x + ox, y + oy), direction) for ox, oy in crossing_cells[direction]):
@@ -354,6 +394,10 @@ class GridMap:
                     costs[neighbour] = score
                     previous[neighbour] = state
                     heappush(pending, (score + math.dist(adjacent, target), score, neighbour))
+        if partial and best is not None and math.dist(start, goal) - best_distance >= 0.08:
+            path = route_to(best)
+            if path and all(self.motion_segment_free(a, b) for a, b in zip([start] + path, path)):
+                return path
         raise NavigationError(409, 'goal_unreachable', 'No footprint-safe route to destination')
 
     def smooth_path(self, start, path):
@@ -476,6 +520,14 @@ class Velocity:
 
 class Navigator:
     """Explicit pose and clearance providers; no pose or safety data means no movement."""
+    PLANNING_RANGE_M = LOCAL_PLANNING_RANGE_M
+    BLOCKED_ATTEMPTS = 5
+    BLOCKED_DURATION_S = 30.0
+    LINGER_WARNING_S = 15.0
+    LINGER_TIMEOUT_S = 30.0
+    LINGER_RADIUS_M = 0.65
+    LINGER_PROGRESS_M = 0.20
+
     def __init__(self, grid, pose_source, obstacle_clear, clock=time.monotonic, max_speed_mm_s=100,
                  patrol_points=(), detector=None, motion_ready=lambda: True, dynamic_map=None,
                  arrival_tolerance_m=None, report=lambda _: None, rotation_clear=None, planner_executor=None,
@@ -483,7 +535,7 @@ class Navigator:
                  clearance_profile=None, power_source=lambda: {'state': 'unconfigured'},
                  localization_quality=lambda: 'unavailable', reset_localization=None,
                  motion_clear=None, speed_scale=None, physical_speed_ratio=1.0,
-                 braking_distance=0.0, localization_epoch=None):
+                 braking_distance=0.0, localization_epoch=None, observed_obstacles=None, radar_sectors=None):
         self.grid, self.pose_source, self.obstacle_clear = grid, pose_source, obstacle_clear
         self.clock, self.max_speed = clock, max_speed_mm_s
         self.patrol_points = tuple(patrol_points)
@@ -491,6 +543,8 @@ class Navigator:
         self.motion_ready = motion_ready
         self.dynamic_map = dynamic_map
         self.obstacle_source = obstacle_source
+        self.observed_obstacles = observed_obstacles
+        self.radar_sectors = radar_sectors
         self.on_motion_state = on_motion_state
         self.clearance_profile = clearance_profile
         self.power_source = power_source
@@ -529,10 +583,17 @@ class Navigator:
         self.escape_started = 0.0
         self.escape_attempts = 0
         self.escape_target_dist = 0.25
-        self.escape_target_yaw = math.radians(38)
+        self.escape_target_yaw = 0.0
         self.last_progress_pose = None
         self.last_progress_yaw = None
         self.last_progress_time = 0.0
+        self.blocked_regions = []
+        self.next_obstacle_inspection = 0.0
+        self.linger_anchor_pos = None
+        self.linger_best_dist = math.inf
+        self.linger_since = None
+        self.linger_last_clock = None
+        self.repeated_blocked_replans = 0
 
     def phase(self):
         if self.localization_lost_since is not None:
@@ -596,10 +657,21 @@ class Navigator:
         start = (pose.x, pose.y)
         paths = []
         for destination in self.goals:
-            paths.append(grid.plan(start, destination, pose.yaw if not paths else None))
+            yaw = pose.yaw if not paths else None
+            if kind == 'navigation':
+                # The static map determines whether the requested goal belongs
+                # to a connected region. Temporary barriers are explored locally.
+                self.grid.plan(start, destination, yaw)
+                try:
+                    path = self.plan_navigation_route(grid, start, destination, yaw, ())
+                except NavigationError:
+                    path = [start]
+                paths.append(path)
+            else:
+                paths.append(grid.smooth_path(start, grid.plan(start, destination, yaw)))
             start = destination
         self.segment_start = (pose.x, pose.y)
-        self.path = grid.smooth_path(self.segment_start, paths[0])
+        self.path = paths[0]
         self.destination = self.goals.pop(0)
         self.report(f'Navigation planned: start={pose.x:.3f},{pose.y:.3f} goal={self.destination} path={self.path}')
         self.last_motion = None
@@ -612,6 +684,13 @@ class Navigator:
             self.proactive_plan = None
         self.replan_required = False
         self.blocked_since = None
+        self.blocked_regions.clear()
+        self.next_obstacle_inspection = 0.0
+        self.linger_anchor_pos = (pose.x, pose.y)
+        self.linger_best_dist = math.dist((pose.x, pose.y), self.destination)
+        self.linger_since = self.clock()
+        self.linger_last_clock = self.linger_since
+        self.repeated_blocked_replans = 0
         self.next_replan = 0.0
         self.arrival_stamp = None
         self.arrival_samples = 0
@@ -653,47 +732,149 @@ class Navigator:
             return bool(self.grid.center_mask[cell[1], cell[0]])
         return grid.free(cell)
 
-    def _open_side_sign(self, pose, goal_bearing):
-        profile = self.clearance_profile(pose) if self.clearance_profile is not None else {}
-        if profile:
-            left_score = min(profile.get(45, profile.get(55, 2.0)), profile.get(90, 2.0))
-            right_score = min(profile.get(-45, profile.get(-55, 2.0)), profile.get(-90, 2.0))
-            if abs(left_score - right_score) >= 0.08:
-                return 1 if left_score > right_score else -1
-        return 1 if goal_bearing >= 0 else -1
+    def _radar_readings(self):
+        if self.radar_sectors is None:
+            return {}
+        readings = self.radar_sectors()
+        return {direction: readings[key] for direction, key in
+                ((0, 'front_nearest_mm'), (90, 'sector_270_mm'), (-90, 'sector_90_mm'))
+                if readings.get(key) is not None}
 
-    def _choose_escape(self, grid, pose, goal_bearing):
+    @staticmethod
+    def _radar_red(readings):
+        return {direction for direction, distance in readings.items() if 0 < distance <= RADAR_DANGER_MM}
+
+    @staticmethod
+    def _radar_speed_factor(readings):
+        caution = [distance for distance in readings.values() if RADAR_DANGER_MM < distance <= NAVIGATION_CAUTION_MM]
+        if not caution:
+            return 1.0
+        proximity = min(1.0, (min(caution) - RADAR_DANGER_MM) / (RADAR_WARNING_MM - RADAR_DANGER_MM))
+        return 0.60 + 0.20 * proximity
+
+    @staticmethod
+    def _nearest_obstacle_distance(grid, position):
+        if grid.footprint is not None:
+            points = grid.obstacle_points
+        else:
+            iy, ix = np.nonzero(grid.cells == '#')
+            if not len(ix):
+                return math.inf
+            points = (np.column_stack((ix, iy)) + 0.5) * grid.resolution + grid.origin
+        if not len(points):
+            return math.inf
+        return float(np.linalg.norm(points - position, axis=1).min())
+
+    def _escape_turn(self, grid, pose, goal_bearing, exploring=False, side=0, max_degrees=135, red=()):
         profile = self.clearance_profile(pose) if self.clearance_profile is not None else {}
-        preferred = self._open_side_sign(pose, goal_bearing)
-        side = -preferred if self.escape_attempts % 3 == 2 else preferred
-        strafe_candidates = [
-            math.radians(side * 90),
-            math.radians(-side * 90),
-            math.radians(side * 135),
-            math.radians(-side * 135),
-        ]
-        safe_strafes = []
-        for bearing in strafe_candidates:
-            if self._direction_safe(grid, pose, bearing, dist=0.14):
-                deg = round(math.degrees(bearing))
-                score = profile.get(deg, 1.0) + (0.15 if bearing * side > 0 else 0.0)
-                safe_strafes.append((score, bearing))
-        best_strafe = max(safe_strafes, key=lambda item: item[0])[1] if safe_strafes else None
+        position = (pose.x, pose.y)
+        candidates = []
+        for degrees in range(-max_degrees, max_degrees + 1, 15):
+            if (degrees == 0 or (side and degrees * side < 0) or
+                    any(abs(degrees - blocked) <= 30 for blocked in red)):
+                continue
+            candidates.append(degrees)
+
+        def score_choice(degrees, bearing):
+            clearance = min(1.0, profile.get(degrees, 0.30))
+            toward_goal = math.cos(bearing - goal_bearing)
+            score = clearance + 0.55 * toward_goal - 0.25 * abs(bearing)
+            if exploring:
+                score += 0.4 * min(1.0, abs(bearing) / (math.pi / 2))
+            return score
+
+        choices = []
+        for degrees in candidates:
+            bearing = math.radians(degrees)
+            if not self._direction_safe(grid, pose, bearing, dist=0.20):
+                continue
+            target = (pose.x + 0.20 * math.cos(pose.yaw + bearing),
+                      pose.y + 0.20 * math.sin(pose.yaw + bearing))
+            if not grid.motion_segment_free(position, target):
+                continue
+            choices.append((score_choice(degrees, bearing), bearing))
+        if not choices:
+            current_dist = self._nearest_obstacle_distance(grid, position)
+            for degrees in candidates:
+                bearing = math.radians(degrees)
+                if not self._direction_safe(grid, pose, bearing, dist=0.14):
+                    continue
+                target = (pose.x + 0.14 * math.cos(pose.yaw + bearing),
+                          pose.y + 0.14 * math.sin(pose.yaw + bearing))
+                if grid.footprint is not None and not grid._segment_free(position, target, grid.allowed_center):
+                    continue
+                if self._nearest_obstacle_distance(grid, target) < current_dist - 1e-3:
+                    continue
+                choices.append((score_choice(degrees, bearing), bearing))
+        if not choices:
+            return None
+        return max(choices)[1]
+
+    def _goal_bearing(self, pose):
+        target = self.path[0] if self.path else self.destination
+        return (math.atan2(target[1] - pose.y, target[0] - pose.x) - pose.yaw + math.pi) % (2 * math.pi) - math.pi
+
+    def _choose_escape(self, grid, pose, goal_bearing, exploring=False):
+        red = self._radar_red(self._radar_readings())
         can_back = self._direction_safe(grid, pose, math.pi, dist=0.14)
+        if len(red) >= 2 and can_back:
+            return 'backoff', math.pi
+        if len(red) == 3:
+            return None
         can_turn = self.rotation_clear(pose, 40)
-        order = (
-            ('strafe', 'backoff', 'turn'),
-            ('backoff', 'strafe', 'turn'),
-            ('turn', 'strafe', 'backoff'),
-        )[self.escape_attempts % 3]
-        for mode in order:
-            if mode == 'strafe' and best_strafe is not None:
-                return 'strafe', best_strafe, side
-            if mode == 'backoff' and can_back:
-                return 'backoff', math.pi, preferred
-            if mode == 'turn' and can_turn:
-                return 'turn', 0.0, side
+        side = -1 if 90 in red and -90 not in red else 1 if -90 in red and 90 not in red else 0
+        turn = self._escape_turn(grid, pose, goal_bearing, exploring, side, red=red) if can_turn else None
+        if turn is not None and (red or self.escape_attempts % 3 != 2 or not can_back):
+            return 'turn', turn
+        if can_back:
+            return 'backoff', math.pi
+        if turn is not None:
+            return 'turn', turn
+        # Pure side motion is the final escape option after reverse and turn.
+        for bearing in (math.pi / 2, -math.pi / 2):
+            if math.degrees(bearing) not in red and self._direction_safe(grid, pose, bearing, dist=0.14):
+                return 'strafe', bearing
         return None
+
+    def _red_forward_curve(self, arbiter, grid, pose, speed, readings, red):
+        if len(red) != 1:
+            return None
+        side = -1 if red == {90} else 1 if red == {-90} else 0
+        turn = self._escape_turn(grid, pose, self._goal_bearing(pose), side=side, max_degrees=45, red=red)
+        if turn is None:
+            return None
+        cruise = self.max_speed * speed / 100
+        velocity = round(cruise * min(0.60, self._radar_speed_factor(readings)), 1)
+        speed_pct = velocity / self.max_speed * 100
+        if not (self.obstacle_clear(pose, 0, speed_pct) and self.obstacle_clear(pose, turn / 2, speed_pct)):
+            return None
+        position = (pose.x, pose.y)
+        forward = (pose.x + 0.10 * math.cos(pose.yaw), pose.y + 0.10 * math.sin(pose.yaw))
+        curved = (pose.x + 0.10 * math.cos(pose.yaw + turn / 2),
+                  pose.y + 0.10 * math.sin(pose.yaw + turn / 2))
+        if not (grid.motion_segment_free(position, forward) and grid.motion_segment_free(position, curved)):
+            if grid.footprint_clear(position, pose.yaw):
+                return None
+            if not (self._direction_safe(grid, pose, 0, dist=0.10, speed_pct=speed_pct) and
+                    self._direction_safe(grid, pose, turn / 2, dist=0.12, speed_pct=speed_pct) and
+                    self._nearest_obstacle_distance(grid, curved) > self._nearest_obstacle_distance(grid, position) + 0.005):
+                return None
+        angular = -math.copysign(min(0.14, max(0.10, abs(turn) * 0.40)), turn)
+        action = Velocity(velocity, 90, angular)
+        self.turning = False
+        self.blocked_since = None
+        self.status_message = '近距遇障，减速转弯绕行中'
+        if action != self.last_motion:
+            arbiter.ctrl.execute(action)
+        self.last_motion = action
+        return 'running', True
+
+    def _start_escape_turn(self, pose, bearing, now):
+        self.escape_mode = 'turn'
+        self.escape_turn_dir = 1 if bearing > 0 else -1
+        self.escape_origin_yaw = pose.yaw
+        self.escape_target_yaw = abs(bearing)
+        self.escape_started = now
 
     def _run_escape(self, arbiter, grid, pose, speed):
         if speed == 0 or pose is None:
@@ -705,6 +886,14 @@ class Navigator:
         now = self.clock()
         position = (pose.x, pose.y)
         cruise = self.max_speed * speed / 100
+        if len(self._radar_red(self._radar_readings())) == 3 and self.escape_mode != 'backoff':
+            if not self._direction_safe(grid, pose, math.pi, dist=0.14):
+                self.stop(arbiter)
+                self.replan_required = True
+                return 'running', False
+            self.escape_mode = 'backoff'
+            self.escape_origin = position
+            self.escape_started = now
         if self.escape_mode == 'strafe':
             if (math.dist(position, self.escape_origin) >= self.escape_target_dist or
                     now - self.escape_started >= 1.6 or
@@ -714,7 +903,7 @@ class Navigator:
                 self.replan_required = True
                 self.next_replan = 0.0
                 return 'running', False
-            direction = round((90.0 - math.degrees(self.escape_bearing)) % 360.0, 1)
+            direction = 0 if self.escape_bearing > 0 else 180
             vel = round(min(max(65.0, cruise * 0.55), 110.0), 1)
             action = Velocity(vel, direction, 0)
             self.status_message = '遇障平移脱困中'
@@ -728,11 +917,12 @@ class Navigator:
             if (moved >= self.escape_target_dist or
                     now - self.escape_started >= 1.6 or
                     not self._direction_safe(grid, pose, math.pi, dist=0.13, speed_pct=20)):
-                if moved >= 0.08 and self.rotation_clear(pose, 40):
-                    self.escape_mode = 'turn'
-                    self.escape_origin_yaw = pose.yaw
-                    self.escape_started = now
-                    self.escape_target_yaw = math.radians(40)
+                red = self._radar_red(self._radar_readings())
+                side = -1 if 90 in red and -90 not in red else 1 if -90 in red and 90 not in red else 0
+                turn = (self._escape_turn(grid, pose, self._goal_bearing(pose), side=side, red=red)
+                        if moved >= 0.08 and len(red) < 3 and self.rotation_clear(pose, 40) else None)
+                if turn is not None:
+                    self._start_escape_turn(pose, turn, now)
                 else:
                     self.stop(arbiter)
                     self.escape_attempts += 1
@@ -750,15 +940,17 @@ class Navigator:
                 return 'running', True
         if self.escape_mode == 'turn':
             turned = abs((pose.yaw - self.escape_origin_yaw + math.pi) % (2 * math.pi) - math.pi)
-            if (turned >= self.escape_target_yaw or
-                    now - self.escape_started >= 2.0 or
+            remaining_turn = max(0.0, self.escape_target_yaw - turned)
+            if (remaining_turn <= math.radians(4) or
+                    now - self.escape_started >= self.escape_target_yaw / 0.18 + 1.5 or
                     not self.rotation_clear(pose, 40)):
                 self.stop(arbiter)
                 self.escape_attempts += 1
                 self.replan_required = True
                 self.next_replan = 0.0
                 return 'running', False
-            action = Velocity(0, 90, -self.escape_turn_dir * 0.24)
+            angular = min(0.30, max(0.18, remaining_turn * 0.65))
+            action = Velocity(0, 90, -self.escape_turn_dir * angular)
             self.status_message = '遇障转向重试中'
             if action != self.last_motion:
                 self.report(f'Navigation escape turn: angular_rate={action.angular_rate:.3f}')
@@ -770,7 +962,10 @@ class Navigator:
     def wait_for_route(self, arbiter, grid, position, reason, speed=100):
         """Hold or execute directional Mecanum escape and retry with fresh obstacle data."""
         now = self.clock()
-        self.status_message = '前方遇障，等待通行' if 'obstacle' in reason.lower() or 'blocked' in reason.lower() or 'clearance' in reason.lower() else '正在绕行障碍物'
+        if self.linger_since is not None and now - self.linger_since >= self.LINGER_WARNING_S:
+            self.status_message = '局部受阻，正在持续尝试绕行脱困'
+        else:
+            self.status_message = '前方遇障，等待通行' if 'obstacle' in reason.lower() or 'blocked' in reason.lower() or 'clearance' in reason.lower() else '正在绕行障碍物'
         if self.blocked_since is None:
             self.blocked_since = now
             self.report(f'Navigation waiting: {reason}')
@@ -785,6 +980,7 @@ class Navigator:
         if self.kind == 'navigation' and self.escape_mode is not None:
             return self._run_escape(arbiter, grid, self.last_pose, speed)
         replan_failed = False
+        explore_blockage = False
         if self.pending_plan is not None:
             if self.last_motion is not None:
                 self.stop(arbiter)
@@ -794,10 +990,16 @@ class Navigator:
             try:
                 path = future.result()
             except NavigationError:
+                explore_blockage = self._note_blocked_route(grid, position)
+                self.next_replan = now + 1.0
                 replan_failed = True
             else:
                 if self.kind != 'navigation' and not grid.motion_segment_free(position, path[0]):
                     return 'running', False
+                if reason == 'Planned path blocked' and path == self.path:
+                    self.repeated_blocked_replans += 1
+                else:
+                    self.repeated_blocked_replans = 0
                 self.path = path
                 self.segment_start = position
                 self.turning = False
@@ -807,26 +1009,38 @@ class Navigator:
                 self.last_progress_pose = position
                 self.last_progress_yaw = self.last_pose.yaw if self.last_pose is not None else None
                 self.last_progress_time = now
-                self.status_message = '正在绕行障碍物'
+                if self.linger_since is not None and now - self.linger_since >= self.LINGER_WARNING_S:
+                    self.status_message = '局部受阻，正在持续尝试绕行脱困'
+                else:
+                    self.status_message = '正在绕行障碍物'
                 self.report(f'Navigation replanned: position={position} goal={self.destination} path={path}')
                 return 'running', False
         yaw = self.last_pose.yaw if self.last_pose is not None else None
         live_front_clear = (reason == 'Planned path blocked' and self.last_pose is not None and
                             self.obstacle_clear(self.last_pose, 0, 25))
-        immediate_block = (not live_front_clear) and any(token in reason for token in (
+        readings = self._radar_readings()
+        red = self._radar_red(readings) if self.kind == 'navigation' else set()
+        radar_red = bool(red)
+        immediate_block = radar_red or self.repeated_blocked_replans >= 2 or ((not live_front_clear) and any(token in reason for token in (
             'Forward clearance', 'Turning clearance', 'Obstacle clearance',
-            'No free forward segment', 'Turn requires', 'Planned path blocked', 'Stuck watchdog'))
+            'No free forward segment', 'Turn requires', 'Planned path blocked', 'Stuck watchdog')))
         if self.kind == 'navigation' and self.last_pose is not None and not replan_failed and not immediate_block:
             if now >= self.next_replan and yaw is not None:
                 self.next_replan = now + 0.25
                 if self.planner_executor is not None:
-                    self.pending_plan = self.planner_executor.submit(self.plan_route, grid, position, self.destination, yaw)
+                    self.pending_plan = self.planner_executor.submit(self._route_planner(), grid, position, self.destination, yaw, *self._route_preference())
                     return 'running', False
                 try:
-                    path = self.plan_route(grid, position, self.destination, yaw)
+                    path = self._route_planner()(grid, position, self.destination, yaw, *self._route_preference())
                 except NavigationError:
+                    explore_blockage = self._note_blocked_route(grid, position)
+                    self.next_replan = now + 1.0
                     replan_failed = True
                 else:
+                    if reason == 'Planned path blocked' and path == self.path:
+                        self.repeated_blocked_replans += 1
+                    else:
+                        self.repeated_blocked_replans = 0
                     if path != self.path or self.replan_required:
                         self.path = path
                         self.segment_start = position
@@ -836,38 +1050,55 @@ class Navigator:
                         self.last_progress_pose = position
                         self.last_progress_yaw = self.last_pose.yaw if self.last_pose is not None else None
                         self.last_progress_time = now
-                        self.status_message = '正在绕行障碍物'
+                        if self.linger_since is not None and now - self.linger_since >= self.LINGER_WARNING_S:
+                            self.status_message = '局部受阻，正在持续尝试绕行脱困'
+                        else:
+                            self.status_message = '正在绕行障碍物'
                         self.report(f'Navigation replanned: position={position} goal={self.destination} path={path}')
                     self.replan_required = False
                     return 'running', False
-        if self.kind == 'navigation' and self.last_pose is not None and (immediate_block or replan_failed):
-            target = self.path[0] if self.path else self.destination
-            goal_bearing = 0.0
-            if target is not None:
-                goal_bearing = (math.atan2(target[1] - position[1], target[0] - position[0]) - self.last_pose.yaw + math.pi) % (2 * math.pi) - math.pi
-            choice = self._choose_escape(grid, self.last_pose, goal_bearing)
+        if self.kind == 'navigation' and self.last_pose is not None:
+            if radar_red:
+                curve = self._red_forward_curve(arbiter, grid, self.last_pose, speed, readings, red)
+                if curve is not None:
+                    return curve
+            choice = None
+            if immediate_block or explore_blockage:
+                choice = self._choose_escape(grid, self.last_pose, self._goal_bearing(self.last_pose), explore_blockage)
+                if explore_blockage:
+                    self.next_obstacle_inspection = now + 6.0
+            elif replan_failed and now >= self.next_obstacle_inspection:
+                self.next_obstacle_inspection = now + 6.0
+                choice = self._inspect_remembered_blockage(grid, self.last_pose)
             if choice is not None:
-                mode, bearing, turn_dir = choice
+                mode, bearing = choice
                 self.escape_mode = mode
                 self.escape_bearing = bearing
-                self.escape_turn_dir = turn_dir
                 self.escape_origin = position
-                self.escape_origin_yaw = self.last_pose.yaw
                 self.escape_started = now
                 self.escape_target_dist = 0.25
-                self.escape_target_yaw = math.radians(52 if self.escape_attempts % 3 == 2 else 38)
+                if mode == 'turn':
+                    self._start_escape_turn(self.last_pose, bearing, now)
                 self.report(f'Navigation escape start: mode={mode} bearing_deg={math.degrees(bearing):.0f} reason={reason}')
                 return self._run_escape(arbiter, grid, self.last_pose, speed)
+            if radar_red:
+                if self.last_motion is not None:
+                    self.stop(arbiter)
+                self.next_replan = max(self.next_replan, now + 1.0)
+                self._note_blocked_route(grid, position)
+                return 'running', False
         if self.last_motion is not None:
             self.stop(arbiter)
         if now >= self.next_replan and yaw is not None and (grid.footprint_clear(position, yaw) or self.kind == 'navigation'):
             self.next_replan = now + 0.25
             if self.planner_executor is not None:
-                self.pending_plan = self.planner_executor.submit(self.plan_route, grid, position, self.destination, yaw)
+                self.pending_plan = self.planner_executor.submit(self._route_planner(), grid, position, self.destination, yaw, *self._route_preference())
                 return 'running', False
             try:
-                path = self.plan_route(grid, position, self.destination, yaw)
+                path = self._route_planner()(grid, position, self.destination, yaw, *self._route_preference())
             except NavigationError:
+                self._note_blocked_route(grid, position)
+                self.next_replan = now + 1.0
                 return 'running', False
             if path != self.path or self.replan_required:
                 self.path = path
@@ -893,6 +1124,26 @@ class Navigator:
             return None
         return float(centers[idx, 0]), float(centers[idx, 1])
 
+    def _path_blocked_ahead(self, grid, position):
+        travelled = 0.0
+        prev = position
+        for waypoint in self.path:
+            seg_len = math.dist(prev, waypoint)
+            if seg_len <= 1e-6:
+                continue
+            begin = max(0.0, 0.28 - travelled)
+            end = min(seg_len, self.PLANNING_RANGE_M - travelled)
+            if begin < end:
+                a = tuple(p + (w - p) * begin / seg_len for p, w in zip(prev, waypoint))
+                b = tuple(p + (w - p) * end / seg_len for p, w in zip(prev, waypoint))
+                if not grid.motion_segment_free(a, b):
+                    return True
+            travelled += seg_len
+            prev = waypoint
+            if travelled >= self.PLANNING_RANGE_M:
+                break
+        return False
+
     def _check_proactive_replan(self, grid, position, yaw):
         if self.kind != 'navigation' or self.planner_executor is None:
             return
@@ -904,7 +1155,8 @@ class Navigator:
                 path = future.result()
             except NavigationError:
                 return
-            if path and grid.motion_segment_free(position, path[0]):
+            if (path and self._path_blocked_ahead(grid, position) and
+                    grid.motion_segment_free(position, path[0])):
                 self.path = path
                 self.segment_start = position
                 self.turning = False
@@ -912,31 +1164,132 @@ class Navigator:
                 self.report(f'Navigation proactive detour: path={path}')
             return
         now = self.clock()
-        if now < self.next_replan or len(self.path) < 1:
+        if now < self.next_replan or not self._path_blocked_ahead(grid, position):
             return
-        travelled = 0.0
-        prev = position
-        for waypoint in self.path:
-            seg_len = math.dist(prev, waypoint)
-            blocked = False
-            if travelled + seg_len > 0.28:
-                if travelled >= 0.28:
-                    blocked = not grid.motion_segment_free(prev, waypoint)
-                else:
-                    ratio = (0.28 - travelled) / seg_len
-                    mid = (prev[0] + ratio * (waypoint[0] - prev[0]),
-                           prev[1] + ratio * (waypoint[1] - prev[1]))
-                    blocked = not grid.motion_segment_free(mid, waypoint)
-            if blocked:
-                self.next_replan = now + 0.35
-                self.status_message = '正在绕行障碍物'
-                self.proactive_plan = self.planner_executor.submit(
-                    self.plan_route, grid, position, self.destination, yaw)
-                return
-            travelled += seg_len
-            prev = waypoint
-            if travelled >= 2.5:
+        self.next_replan = now + 0.35
+        self.status_message = '正在绕行障碍物'
+        self.proactive_plan = self.planner_executor.submit(
+            self.plan_navigation_route, grid, position, self.destination, yaw, tuple(self.path))
+
+    def _route_planner(self):
+        return self.plan_navigation_route if self.kind == 'navigation' else self.plan_route
+
+    def _route_preference(self):
+        return (tuple(self.path),) if self.kind == 'navigation' else ()
+
+    @staticmethod
+    def plan_navigation_route(grid, start, destination, yaw, preferred):
+        # Keep progressing along a viable detour even when a previously seen
+        # obstacle is no longer in view. A shortened route alone is no reason
+        # to abandon the remaining waypoints.
+        if (preferred and grid.cell(*preferred[-1]) == grid.cell(*destination) and
+                all(grid.motion_segment_free(a, b) for a, b in zip((start,) + preferred, preferred))):
+            return list(preferred)
+        preferred_heading = None
+        for waypoint in preferred:
+            if math.dist(start, waypoint) >= 0.15:
+                preferred_heading = math.atan2(waypoint[1] - start[1], waypoint[0] - start[0])
                 break
+        try:
+            path = grid.plan(start, destination, yaw, preferred_heading=preferred_heading)
+        except NavigationError:
+            # A temporary disconnected map can still have a reachable frontier.
+            # Approach it before deciding whether the blockage persists.
+            try:
+                path = grid._plan_circular(start, destination, partial=True, preferred_heading=preferred_heading)
+            except NavigationError:
+                if grid.footprint is None:
+                    raise
+                path = grid._plan_footprint(start, destination, yaw, partial=True)
+        return grid.smooth_path(start, path)
+
+    def _mapped_obstacle_points(self, grid):
+        iy, ix = np.nonzero((grid.cells == '#') & (self.grid.cells != '#'))
+        return (np.column_stack((ix, iy)) + 0.5) * grid.resolution + grid.origin
+
+    def _inspect_remembered_blockage(self, grid, pose):
+        if self.observed_obstacles is None or not self.rotation_clear(pose, 40):
+            return None
+        position = (pose.x, pose.y)
+        observed = np.asarray(self.observed_obstacles()).reshape(-1, 2)
+        if np.any(np.linalg.norm(observed - position, axis=1) <= NEAR_BLOCKAGE_RANGE_M):
+            return None
+        # A remembered obstruction behind the scanner must be observed again
+        # before it can count toward a blocked-route conclusion.
+        remembered = self._mapped_obstacle_points(grid)
+        distances = np.linalg.norm(remembered - position, axis=1)
+        if not len(distances) or distances.min() > NEAR_BLOCKAGE_RANGE_M:
+            return None
+        nearest = remembered[distances.argmin()]
+        bearing = (math.atan2(nearest[1] - pose.y, nearest[0] - pose.x) - pose.yaw + math.pi) % (2 * math.pi) - math.pi
+        return ('turn', bearing) if abs(bearing) >= math.radians(15) else None
+
+    def _note_blocked_route(self, grid, position):
+        # Only actual mapped temporary obstacles can establish an obstructed
+        # route. Count repeated failed local plans, not control loop iterations.
+        if self.kind != 'navigation':
+            return False
+        if self.observed_obstacles is not None:
+            points = np.asarray(self.observed_obstacles()).reshape(-1, 2)
+        else:
+            points = self._mapped_obstacle_points(grid)
+        if not np.any(np.linalg.norm(points - position, axis=1) <= NEAR_BLOCKAGE_RANGE_M):
+            return False
+        now = self.clock()
+        region = next((entry for entry in self.blocked_regions if math.dist(position, entry['position']) <= 0.8), None)
+        remaining = math.dist(position, self.destination)
+        if region is None:
+            self.blocked_regions.append(dict(position=position, first=now, last=now, attempts=1, remaining=remaining))
+            return True
+        if remaining < region['remaining'] - 0.30:
+            region.update(first=now, last=now, attempts=1, remaining=remaining)
+            return True
+        if now - region['last'] < 6.0:
+            return False
+        region['last'] = now
+        region['attempts'] += 1
+        if region['attempts'] >= self.BLOCKED_ATTEMPTS and now - region['first'] >= self.BLOCKED_DURATION_S:
+            raise NavigationError(409, 'path_blocked', '附近持续受阻超过30秒（可能存在实际障碍或地图误差），已自动停止导航')
+        return True
+
+    def _pause_linger_timer(self):
+        now = self.clock()
+        if self.linger_since is not None and self.linger_last_clock is not None:
+            self.linger_since += max(0.0, now - self.linger_last_clock)
+        self.linger_last_clock = now
+
+    def _update_linger_watchdog(self, grid, pose, speed):
+        if self.kind != 'navigation' or speed == 0 or pose is None:
+            return False
+        now = self.clock()
+        position = (pose.x, pose.y)
+        remaining = math.dist(position, self.destination)
+        if self.linger_anchor_pos is None or self.linger_since is None:
+            self.linger_anchor_pos = position
+            self.linger_best_dist = remaining
+            self.linger_since = now
+            self.linger_last_clock = now
+            return False
+        if (remaining <= self.linger_best_dist - self.LINGER_PROGRESS_M or
+                math.dist(position, self.linger_anchor_pos) >= self.LINGER_RADIUS_M):
+            self.linger_anchor_pos = position
+            self.linger_since = now
+        self.linger_best_dist = min(self.linger_best_dist, remaining)
+        self.linger_last_clock = now
+        lingered = now - self.linger_since
+        if remaining <= self.arrival_tolerance + 0.05:
+            return False
+        if lingered >= self.LINGER_TIMEOUT_S:
+            if self.observed_obstacles is not None:
+                points = np.asarray(self.observed_obstacles()).reshape(-1, 2)
+            else:
+                points = self._mapped_obstacle_points(grid)
+            near_obstacle = bool(len(points) and np.any(np.linalg.norm(points - position, axis=1) <= NEAR_BLOCKAGE_RANGE_M))
+            partial_frontier = bool(self.path) and grid.cell(*self.path[-1]) != grid.cell(*self.destination)
+            if near_obstacle or partial_frontier or self.blocked_regions:
+                raise NavigationError(409, 'path_blocked', '附近持续受阻超过30秒（可能存在实际障碍或地图误差），已自动停止导航')
+            raise NavigationError(409, 'navigation_stuck', '小车在同一区域徘徊超过30秒无法脱困，已自动停止导航')
+        return lingered >= self.LINGER_WARNING_S
 
     @staticmethod
     def plan_route(grid, start, destination, yaw=None):
@@ -964,6 +1317,7 @@ class Navigator:
                 self.arrival_samples = 0
                 self.report('Navigation paused: localization or scan unavailable')
             self.status_message = '定位恢复中'
+            self._pause_linger_timer()
             if self.kind != 'navigation' and self.clock() - self.localization_lost_since >= 5.0:
                 raise NavigationError(503, 'localization_unavailable', 'Localization recovery timed out')
             return 'running', False
@@ -990,10 +1344,15 @@ class Navigator:
             self.last_progress_yaw = pose.yaw
             self.last_progress_time = self.clock()
             self.report(f'Navigation localization recovered: position={position}')
-            # A stationary pose refresh during a costly plan must not trigger
-            # an endless chain of new plans. Reuse a still-safe segment after
-            # a small recovery and keep an in-flight plan until it completes.
-            if (self.pending_plan is not None or translation > 0.08 or abs(yaw_change) > math.radians(10) or
+            # Reuse a still-safe segment after a small continuous recovery so
+            # brief scan hiccups do not cause unnecessary stop-and-replan jerks.
+            reuse_ok = (self.kind == 'navigation' and bool(self.path) and
+                        translation <= 0.35 and abs(yaw_change) <= math.radians(25) and
+                        grid.motion_segment_free(position, self.path[0]))
+            if (self.pending_plan is not None or not reuse_ok) and (
+                    self.pending_plan is not None or not self.path or
+                    translation > (0.35 if self.kind == 'navigation' else 0.08) or
+                    abs(yaw_change) > math.radians(25 if self.kind == 'navigation' else 10) or
                     not grid.motion_segment_free(position, self.path[0])):
                 self.replan_required = True
                 return self.wait_for_route(arbiter, grid, position, 'Replanning after localization recovery', speed=speed)
@@ -1049,10 +1408,24 @@ class Navigator:
             self.last_progress_pose = position
             self.last_progress_yaw = pose.yaw
             self.last_progress_time = self.clock()
+            self._pause_linger_timer()
             self.status_message = '速度为 0 · 已暂停移动'
             return 'running', False
+        lingering_warning = self._update_linger_watchdog(grid, pose, speed)
+        if lingering_warning:
+            self.status_message = '局部受阻，正在持续尝试绕行脱困'
         if self.kind == 'navigation' and self.escape_mode is not None:
-            return self._run_escape(arbiter, grid, pose, speed)
+            result = self._run_escape(arbiter, grid, pose, speed)
+            if lingering_warning:
+                self.status_message = '局部受阻，正在持续尝试绕行脱困'
+            return result
+        if (self.kind == 'navigation' and len(self.path) == 1 and
+                grid.cell(*self.path[0]) != grid.cell(*self.destination) and
+                math.dist(position, self.path[0]) <= max(0.09, self.arrival_tolerance)):
+            result = self.wait_for_route(arbiter, grid, position, 'Exploration frontier reached', speed=speed)
+            if lingering_warning:
+                self.status_message = '局部受阻，正在持续尝试绕行脱困'
+            return result
         if self.kind == 'navigation':
             yaw_delta = (abs((pose.yaw - self.last_progress_yaw + math.pi) % (2 * math.pi) - math.pi)
                          if self.last_progress_yaw is not None else 0.0)
@@ -1066,11 +1439,23 @@ class Navigator:
                 self.last_progress_yaw = pose.yaw
                 self.last_progress_time = self.clock()
                 self.escape_attempts = 0
+                self.repeated_blocked_replans = 0
             elif (self.pending_plan is None and self.last_motion is not None and
                   self.clock() - self.last_progress_time >= 3.0 and
                   remaining > self.arrival_tolerance + 0.05):
                 self.last_progress_time = self.clock()
-                return self.wait_for_route(arbiter, grid, position, 'Stuck watchdog', speed=speed)
+                result = self.wait_for_route(arbiter, grid, position, 'Stuck watchdog', speed=speed)
+                if lingering_warning:
+                    self.status_message = '局部受阻，正在持续尝试绕行脱困'
+                return result
+        readings = self._radar_readings()
+        if self.kind == 'navigation':
+            red = self._radar_red(readings)
+            if red:
+                curve = self._red_forward_curve(arbiter, grid, pose, speed, readings, red)
+                if curve is not None:
+                    return curve
+                return self.wait_for_route(arbiter, grid, position, 'Radar red obstacle clearance', speed=speed)
         self._check_proactive_replan(grid, position, pose.yaw)
         while len(self.path) > 1:
             waypoint = self.path[0]
@@ -1106,7 +1491,23 @@ class Navigator:
                 near_end = (position[0] + ratio * (self.path[0][0] - position[0]),
                             position[1] + ratio * (self.path[0][1] - position[1]))
             if not grid.motion_segment_free(position, near_end):
-                return self.wait_for_route(arbiter, grid, position, 'Planned path blocked', speed=speed)
+                can_exit_halo = False
+                if not grid.footprint_clear(position, pose.yaw):
+                    heading_bearing = (math.atan2(near_end[1] - pose.y, near_end[0] - pose.x) - pose.yaw + math.pi) % (2 * math.pi) - math.pi
+                    cell_end = grid.cell(*near_end)
+                    center_ok = (grid._segment_free(position, near_end, grid.allowed_center)
+                                 if grid.footprint is not None else
+                                 (grid.in_bounds(cell_end) and grid.cells[cell_end[1], cell_end[0]] != '#'))
+                    can_exit_halo = (
+                        center_ok and
+                        self._nearest_obstacle_distance(grid, near_end) > self._nearest_obstacle_distance(grid, position) + 0.005 and
+                        self.obstacle_clear(pose, heading_bearing, 25)
+                    )
+                if not can_exit_halo:
+                    result = self.wait_for_route(arbiter, grid, position, 'Planned path blocked', speed=speed)
+                    if lingering_warning:
+                        self.status_message = '局部受阻，正在持续尝试绕行脱困'
+                    return result
         elif not grid.motion_segment_free(position, self.path[0]):
             return self.wait_for_route(arbiter, grid, position, 'Planned path blocked', speed=speed)
         goal = self.path[0]
@@ -1171,28 +1572,13 @@ class Navigator:
             if tight:
                 velocity = min(velocity, cruise * 0.80)
             velocity *= max(0.55, math.cos(bearing))
+            velocity = min(velocity, cruise * self._radar_speed_factor(readings))
             for factor in (1.0, 0.65, 0.40, 0.22):
                 candidate_speed = velocity * factor
                 if self.obstacle_clear(pose, 0, candidate_speed / self.max_speed * 100):
                     velocity = candidate_speed
                     break
             else:
-                if self.kind == 'navigation':
-                    preferred = self._open_side_sign(pose, bearing)
-                    for oblique_deg in (preferred * 35, -preferred * 35, preferred * 55, -preferred * 55):
-                        oblique = math.radians(oblique_deg)
-                        if self._direction_safe(grid, pose, oblique, dist=0.14, speed_pct=25):
-                            direction = round((90.0 - oblique_deg) % 360.0, 1)
-                            slide_vel = round(min(max(65.0, cruise * 0.55), 110.0), 1)
-                            action = Velocity(slide_vel, direction, 0)
-                            self.blocked_since = None
-                            self.backing_up_from = None
-                            self.status_message = '单侧避障平移绕行中'
-                            if action != self.last_motion:
-                                self.report(f'Navigation oblique slide: speed={action.speed:.1f} direction={action.direction:.1f}')
-                                arbiter.ctrl.execute(action)
-                            self.last_motion = action
-                            return 'running', True
                 return self.wait_for_route(arbiter, grid, position, 'Forward clearance unavailable', speed=speed)
             angular = 0 if abs(bearing) <= math.radians(5) else max(-0.14, min(0.14, -bearing * 0.40))
             angular = round(angular / 0.015) * 0.015
@@ -1200,7 +1586,9 @@ class Navigator:
             action = Velocity(velocity, 90, angular)
         self.blocked_since = None
         self.backing_up_from = None
-        if self.proactive_plan is None:
+        if lingering_warning:
+            self.status_message = '局部受阻，正在持续尝试绕行脱困'
+        elif self.proactive_plan is None:
             self.status_message = '正在前往目的地'
         if action != self.last_motion:
             if (self.last_motion is None or abs(action.speed - self.last_motion.speed) >= 5 or
