@@ -49,13 +49,15 @@ atc --model=yolo11n.onnx --framework=5 --output=yolo11n \
 "detector": {
   "factory": "yolo11_detector:patrol_person_detector",
   "model_path": "weights/yolo11n.om",
-  "conf_threshold": 0.35,
+  "conf_threshold": 0.50,
   "iou_threshold": 0.45,
   "class_ids": [0],
   "label": "person",
   "message": "发现疑似陌生人员"
 }
 ```
+
+人员检测的默认置信度阈值为 `0.50`。车端导航配置中的 `detector.conf_threshold` 优先于默认值。已部署的车辆如需采用新阈值，请将该字段改为 `0.50` 或删除该字段，并在车辆静止时重启 `astra-phone` 服务。
 
 `model_path` 为相对路径时相对 `python/` 目录解析。检测线程复用 `CameraBroadcaster` 的彩色帧。连续出现的同一 `label` 由 `DetectionWorker` 去重，事件通过 `/api/v1/status` 的 `detection` 字段上报给 HarmonyOS 巡检页。
 

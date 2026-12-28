@@ -25,6 +25,7 @@ import numpy as np
 
 INPUT_SIZE = 640
 PERSON_CLASS_ID = 0
+DEFAULT_CONF_THRESHOLD = 0.50
 
 # pyACL data type values (acl.h).  Model outputs are normally float32.
 ACL_FLOAT = 0
@@ -321,7 +322,7 @@ class _AclSession:
 class Yolo11Detector:
     """Load a YOLO11 OM once and detect objects in BGR frames."""
 
-    def __init__(self, model_path, conf_threshold=0.35, iou_threshold=0.45,
+    def __init__(self, model_path, conf_threshold=DEFAULT_CONF_THRESHOLD, iou_threshold=0.45,
                  max_detections=100):
         model_path = Path(model_path).expanduser()
         if not model_path.is_file():
@@ -367,7 +368,7 @@ def patrol_person_detector(config):
         model_path = Path(__file__).resolve().parent / model_path
     detector = Yolo11Detector(
         model_path,
-        conf_threshold=config.get('conf_threshold', 0.35),
+        conf_threshold=config.get('conf_threshold', DEFAULT_CONF_THRESHOLD),
         iou_threshold=config.get('iou_threshold', 0.45),
         max_detections=config.get('max_detections', 100),
     )
@@ -422,7 +423,7 @@ def main(argv=None):
     parser.add_argument('--image', required=True)
     parser.add_argument('--class-ids', default=str(PERSON_CLASS_ID),
                         help='comma-separated class filters; use empty for all')
-    parser.add_argument('--conf', type=float, default=0.35)
+    parser.add_argument('--conf', type=float, default=DEFAULT_CONF_THRESHOLD)
     parser.add_argument('--iou', type=float, default=0.45)
     parser.add_argument('--repeat', type=int, default=1)
     parser.add_argument('--save')

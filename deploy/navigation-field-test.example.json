@@ -39,7 +39,7 @@
   "detector": {
     "factory": "yolo11_detector:patrol_person_detector",
     "model_path": "weights/yolo11n.om",
-    "conf_threshold": 0.35,
+    "conf_threshold": 0.50,
     "iou_threshold": 0.45,
     "class_ids": [0],
     "label": "person",

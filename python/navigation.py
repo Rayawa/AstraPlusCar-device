@@ -43,10 +43,60 @@ class Pose:
         return {'x': self.x, 'y': self.y, 'yaw': self.yaw, 'age_ms': round(age * 1000)}
 
 
+class ActivityBoundary:
+    """Keep sub-cell motion inside the authored vehicle-centre polygon."""
+
+    def __init__(self, activity):
+        rings = [activity['outer']] + activity['holes']
+        self.contours = []
+        self.edges = []
+        for ring in rings:
+            vertices = [(p['x'], p['y']) for p in ring]
+            self.contours.append(np.asarray(vertices, dtype=np.float32))
+            for (x, y), (u, v) in zip(vertices, vertices[1:] + vertices[:1]):
+                self.edges.append((x, y, u - x, v - y))
+
+    def margin(self, point):
+        position = float(point[0]), float(point[1])
+        distance = cv2.pointPolygonTest(self.contours[0], position, True)
+        for hole in self.contours[1:]:
+            distance = min(distance, -cv2.pointPolygonTest(hole, position, True))
+        return distance
+
+    def contains_segment(self, start, end):
+        first, last = self.margin(start), self.margin(end)
+        if first < 0 or last < 0:
+            return False
+        # A segment covered by the two endpoint clearance discs cannot leave.
+        if first + last >= math.dist(start, end):
+            return True
+        # At a re-entrant corner even two points in one permitted raster cell
+        # can straddle forbidden space. Check each interval between crossings.
+        x, y = start
+        dx, dy = end[0] - x, end[1] - y
+        crossings = [0., 1.]
+        for u, v, ex, ey in self.edges:
+            cross = dx * ey - dy * ex
+            if abs(cross) < 1e-12:
+                continue
+            t = ((u - x) * ey - (v - y) * ex) / cross
+            s = ((u - x) * dy - (v - y) * dx) / cross
+            if 0 < t < 1 and -1e-9 <= s <= 1 + 1e-9:
+                crossings.append(t)
+        crossings.sort()
+        for a, b in zip(crossings, crossings[1:]):
+            mid = (a + b) / 2
+            if self.margin((x + mid * dx, y + mid * dy)) < 0:
+                return False
+        return True
+
+
 class GridMap:
     """Rows run south to north; unknown and occupied cells are both non-traversable."""
-    def __init__(self, map_id, origin, resolution, rows, clearance=0.22, center_mask=None, footprint=None):
+    def __init__(self, map_id, origin, resolution, rows, clearance=0.22, center_mask=None, footprint=None,
+                 activity=None):
         self.map_id = map_id
+        self.activity = activity
         self.origin = tuple(float(v) for v in origin)
         self.resolution = float(resolution)
         self.clearance = clearance
@@ -130,7 +180,7 @@ class GridMap:
             free &= ~inside(hole)
         rows = np.where(free, '.', '?')
         grid = cls(reference['mapId'], origin, resolution, [''.join(row) for row in rows],
-                   clearance=clearance, center_mask=free, footprint=footprint)
+                   clearance=clearance, center_mask=free, footprint=footprint, activity=ActivityBoundary(activity))
         grid.field_validated = False
         return grid
 
@@ -172,6 +222,23 @@ class GridMap:
                 raise
         return self._plan_footprint(start, goal, yaw)
 
+    def require_connected(self, start, goal, yaw):
+        """Validate a request on the static map without running A* on the writer."""
+        source, target = self.cell(*start), self.cell(*goal)
+        if self.footprint is not None and len(self.obstacle_points):
+            # A static rectangular corridor can depend on heading. Keep its
+            # exact reachability check. Field-test hits belong to the live grid.
+            self.plan(start, goal, yaw)
+            return
+        if not self.free(source) or not self.free(target):
+            raise NavigationError(409, 'goal_unreachable', 'Start or destination lacks navigable clearance')
+        # A diagonal in A* requires both orthogonal neighbours to be free, so
+        # four-connectivity is sufficient and cannot join corner-only regions.
+        mask = self.traversable.astype(np.uint8)
+        cv2.floodFill(mask, None, source, 2, flags=4)
+        if mask[target[1], target[0]] != 2:
+            raise NavigationError(409, 'goal_unreachable', 'No traversable route to destination')
+
     def _escape_source(self, source, max_depth=6):
         """Find nearest free cell within a few cells when grazing an inflation margin."""
         if self.center_mask is None or not self.allowed_center(source):
@@ -182,8 +249,7 @@ class GridMap:
         while queue:
             cell, depth = queue.popleft()
             if self.free(cell):
-                if self._segment_free(self.center(source), self.center(cell),
-                                      lambda c: self.in_bounds(c) and self.cells[c[1], c[0]] != '#'):
+                if self._segment_free(self.center(source), self.center(cell), self.allowed_center):
                     return cell
                 continue
             if depth >= max_depth:
@@ -191,7 +257,7 @@ class GridMap:
             cx, cy = cell
             for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
                 nxt = (cx + dx, cy + dy)
-                if nxt not in visited and self.in_bounds(nxt) and self.cells[nxt[1], nxt[0]] != '#':
+                if nxt not in visited and self.allowed_center(nxt):
                     visited.add(nxt)
                     queue.append((nxt, depth + 1))
         return None
@@ -334,9 +400,23 @@ class GridMap:
         def fits(cell, direction):
             return self.in_bounds(cell) and bool(masks[direction][cell[1], cell[0]])
 
-        if not partial and not any(fits(target, direction) for direction in range(len(directions))):
-            raise NavigationError(409, 'goal_unreachable', 'Destination lacks rectangular footprint clearance')
-        _, components = cv2.connectedComponents(np.logical_or.reduce(masks).astype(np.uint8), connectivity=8)
+        # A cell can fit one heading but have no legal approach in that
+        # direction. Precompute the exact supercover for each forward step,
+        # both for fast rejection and to keep the search inner loop small.
+        steps = []
+        for mask, delta, crossed in zip(masks, directions, crossing_cells):
+            kernel = np.zeros((5, 5), np.uint8)
+            for dx, dy in ((0, 0), delta, *crossed):
+                kernel[dy + 2, dx + 2] = 1
+            steps.append(cv2.erode(mask.astype(np.uint8), kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0))
+        if not partial and source != target:
+            for (dx, dy), step in zip(directions, steps):
+                predecessor = target[0] - dx, target[1] - dy
+                if self.in_bounds(predecessor) and step[predecessor[1], predecessor[0]]:
+                    break
+            else:
+                raise NavigationError(409, 'goal_unreachable', 'No footprint-safe approach to destination')
+        _, components = cv2.connectedComponents(np.logical_or.reduce(masks).astype(np.uint8), connectivity=4)
         if not components[source[1], source[0]] or (not partial and components[source[1], source[0]] != components[target[1], target[0]]):
             raise NavigationError(409, 'goal_unreachable', 'No connected rectangular footprint corridor')
 
@@ -378,15 +458,12 @@ class GridMap:
                 if all(self.motion_segment_free(a, b) for a, b in zip([start] + path, path)):
                     return path
                 continue
+            can_turn = self.free((x, y))
             for direction, (dx, dy) in enumerate(directions):
-                if direction != heading and not self.free((x, y)):
+                if (direction != heading and not can_turn) or not steps[direction][y, x]:
                     continue
                 adjacent = (x + dx, y + dy)
                 if partial and math.dist(adjacent, source) * self.resolution > NEAR_BLOCKAGE_RANGE_M:
-                    continue
-                if not fits((x, y), direction) or not fits(adjacent, direction):
-                    continue
-                if any(not fits((x + ox, y + oy), direction) for ox, oy in crossing_cells[direction]):
                     continue
                 neighbour = (*adjacent, direction)
                 score = cost + math.hypot(dx, dy) + (0.8 if direction != heading else 0.0)
@@ -442,6 +519,8 @@ class GridMap:
         target = self.cell(*goal)
         if not free((x, y)) or not free(target):
             return False
+        if self.activity is not None and not self.activity.contains_segment(start, goal):
+            return False
         dx, dy = goal[0] - start[0], goal[1] - start[1]
         # Traverse every cell crossed by the segment, including both adjacent
         # cells at a corner. Sparse distance samples can miss a corner collision.
@@ -489,7 +568,7 @@ class GridMap:
         cells = self.cells.copy()
         cells[y[changed], x[changed]] = '#'
         return GridMap(self.map_id, self.origin, self.resolution,
-                       cells, self.clearance, self.center_mask, self.footprint)
+                       cells, self.clearance, self.center_mask, self.footprint, self.activity)
 
     def raycast(self, pose, bearings, max_range=8.0):
         """Synthetic range observations from the uninflated occupancy grid."""
@@ -654,21 +733,32 @@ class Navigator:
             raise NavigationError(503, 'model_unavailable', 'Patrol detector is unavailable')
         grid = self.current_grid()
         start = (pose.x, pose.y)
+        if self.grid.activity is not None and self.grid.activity.margin(start) < 0:
+            raise NavigationError(409, 'unsafe_position', 'Current position is outside the activity polygon')
         destination = self.goals[0]
         defer_plan = kind == 'patrol' and self.planner_executor is not None
         if kind == 'navigation':
-            # The static map determines whether the goal belongs to a connected region.
-            self.grid.plan(start, destination, pose.yaw)
-            try:
-                path = self.plan_navigation_route(grid, start, destination, pose.yaw, ())
-            except NavigationError:
-                path = [start]
+            if self.grid.activity is not None and self.grid.activity.margin(destination) < 0:
+                raise NavigationError(409, 'goal_unreachable', 'Destination is outside the activity polygon')
+            self.grid.require_connected(start, destination, pose.yaw)
+            if grid.preferred_segment(start, destination) and grid.motion_segment_free(start, destination):
+                path = [destination]
+            elif self.planner_executor is not None:
+                # Large initial detours must not starve stop and renew requests.
+                defer_plan = True
+                path = []
+            else:
+                try:
+                    path = self.plan_navigation_route(grid, start, destination, pose.yaw, ())
+                except NavigationError:
+                    path = [start]
         else:
             # Plan only the current leg in the start request. Future legs use
             # fresh obstacles when the vehicle reaches each preceding waypoint.
             allowed = self.grid.allowed_center if self.grid.center_mask is not None else self.grid.free
             for index, point in enumerate(self.goals, 1):
-                if not allowed(self.grid.cell(*point)):
+                if (not allowed(self.grid.cell(*point)) or
+                        (self.grid.activity is not None and self.grid.activity.margin(point) < 0)):
                     raise NavigationError(409, 'goal_unreachable', f'Patrol waypoint {index} {point} is outside the allowed area')
             path = [] if defer_plan else self.plan_route(grid, start, destination, pose.yaw)
         self.segment_start = start
@@ -713,6 +803,13 @@ class Navigator:
 
     def set_idle(self):
         self.escape_mode = None
+        for future in (self.pending_plan, self.proactive_plan):
+            if future is not None:
+                future.cancel()
+        self.pending_plan = self.proactive_plan = None
+        cancel = getattr(self.planner_executor, 'cancel_active', None)
+        if cancel is not None:
+            cancel()
         self.on_motion_state(False, False)
 
     def stop(self, arbiter):

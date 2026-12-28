@@ -1,8 +1,6 @@
 """Configure real phone-mode localization and the navigation backend."""
 import json
 import math
-from concurrent.futures import ProcessPoolExecutor
-from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +8,7 @@ import numpy as np
 from lidar_localization import LiveLocalization, ScanMatcher
 from navigation import DEFAULT_MAP, MAP_ID, GridMap, Navigator
 from patrol_detection import load_detector
+from planning_worker import PlanningWorker
 from power_monitor import PowerMonitor
 
 
@@ -146,7 +145,7 @@ def live_navigator(config_path, lidar, camera, cleanup, report=print):
                 assistance.set_active(active or moving)
         except Exception as exc:
             report(f'Depth assist unavailable: {exc}')
-    planner = cleanup.enter_context(ProcessPoolExecutor(max_workers=1, mp_context=get_context('spawn')))
+    planner = cleanup.enter_context(PlanningWorker())
     power = None
     if 'battery' in config:
         battery = config['battery']

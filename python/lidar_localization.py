@@ -27,6 +27,12 @@ class ScanMatcher:
         # Only explicit occupied cells contribute positive localization evidence.
         self.distance = cv2.distanceTransform((grid.cells != '#').astype(np.uint8),
                                               cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * grid.resolution
+        # A laser return lies on a surface, not necessarily at a cell centre.
+        # Interpolate the zero crossing between occupied and free cell centres.
+        self.surface = self.distance - cv2.distanceTransform(
+            (grid.cells == '#').astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * grid.resolution
+        offsets = np.arange(-2, 3) * min(.02, .4 * grid.resolution)
+        self.refinement = np.array(np.meshgrid(offsets, offsets, np.radians(np.arange(-2, 3)))).reshape(3, -1)
         # A return confirms that the intervening ray was free. Unknown map
         # cells provide weaker contradiction evidence than occupied cells.
         self.ray_penalty = np.where(grid.cells == '#', 1.0, np.where(grid.cells == '?', 0.5, 0.0))
@@ -82,13 +88,17 @@ class ScanMatcher:
     def _free_ray_points(self, points):
         rays = points[::2] - (self.sensor_x, self.sensor_y)
         distances = np.linalg.norm(rays, axis=1)
-        samples = []
         # Uniform spacing gives long, informative rays more free-space
         # evidence while excluding the chassis and uncertain endpoints.
-        for ray, distance in zip(rays, distances):
-            positions = np.arange(0.25, distance - 0.15, 0.20)
-            samples.extend(ray[None, :] * positions[:, None] / distance)
-        return np.asarray(samples).reshape(-1, 2) + (self.sensor_x, self.sensor_y)
+        if not len(distances):
+            return np.empty((0, 2))
+        stops = distances - 0.15
+        positions = np.arange(0.25, stops.max(), 0.20)
+        # Match the per-ray arange length even at a floating-point boundary.
+        counts = np.ceil((stops - 0.25) / 0.20)
+        i, j = np.nonzero(np.arange(len(positions)) < counts[:, None])
+        samples = rays[i] * positions[j, None] / distances[i, None]
+        return samples + (self.sensor_x, self.sensor_y)
 
     def _offsets(self, points, angle):
         cosine, sine = math.cos(angle), math.sin(angle)
@@ -153,6 +163,83 @@ class ScanMatcher:
     def _distinct(a, b, distance=0.35, angle=math.radians(25)):
         return math.dist(a[:2], b[:2]) >= distance or abs(wrap(a[2] - b[2])) >= angle
 
+    def _surface_distances(self, x, y, yaw, points):
+        res = self.grid.resolution
+        cosine, sine = np.cos(yaw)[:, None], np.sin(yaw)[:, None]
+        xs = (x[:, None] - self.grid.origin[0] + cosine * points[:, 0] - sine * points[:, 1]) / res - .5
+        ys = (y[:, None] - self.grid.origin[1] + sine * points[:, 0] + cosine * points[:, 1]) / res - .5
+        return cv2.remap(self.surface, xs.astype(np.float32), ys.astype(np.float32),
+                         cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=.22)
+
+    def _refine_local(self, sweep, prior, winner, position_hint=None):
+        """Fine alignment around an accepted local match or one global hypothesis."""
+        points = self._matching_points(sweep, sector_degrees=2)
+        ox, oy, angles = self.refinement
+        x, y, yaw = winner[0] + ox, winner[1] + oy, winner[2] + angles
+        res = self.grid.resolution
+        gx = (x - self.grid.origin[0]) / res
+        gy = (y - self.grid.origin[1]) / res
+        valid = (gx >= 0) & (gx < self.grid.width) & (gy >= 0) & (gy < self.grid.height)
+        valid[valid] = self.position_mask[gy[valid].astype(int), gx[valid].astype(int)]
+        if position_hint is not None:
+            valid &= np.hypot(x - position_hint[0], y - position_hint[1]) <= self.POSITION_HINT_RADIUS
+        residuals = self._surface_distances(x, y, yaw, points)
+        # A transient obstacle must not drag the solution towards nearby walls.
+        ranges = np.linalg.norm(points - (self.sensor_x, self.sensor_y), axis=1)
+        weights = np.minimum(1., (ranges / .65) ** 2)
+        cost = (np.minimum(.15, np.abs(residuals)) * weights).sum(axis=1) / weights.sum()
+        if prior is not None:
+            cost += .04 * np.hypot(x - prior.x, y - prior.y) + .015 * np.abs(wrap(yaw - prior.yaw))
+        cost[~valid] = np.inf
+        index = int(cost.argmin())
+        if not math.isfinite(cost[index]):
+            return None
+        return Pose(float(x[index]), float(y[index]), wrap(float(yaw[index])), sweep.stamp)
+
+    def _surface_score(self, candidates, points, rays):
+        errors = np.abs(self._surface_distances(*candidates.T, points))
+        cost = np.minimum(.09, errors).mean(axis=1)
+        if len(rays):
+            # A free beam that passes through a wall contradicts a proposed
+            # pose even if its endpoint happens to match a different wall.
+            interior = self._surface_distances(*candidates.T, rays)
+            cost += .4 * (interior < -.5 * self.grid.resolution).mean(axis=1)
+        return cost, (errors <= .05).mean(axis=1)
+
+    def _global_match(self, sweep, candidates, scores, margin, position_hint):
+        """Resolve competing sites using surface alignment and clear ray interiors."""
+        # A near tie on a 5 cm grid can be several metres apart in the room.
+        # Compare distinct neighbourhoods after sub-cell alignment. If the
+        # room is too repetitive to bound the work, do not publish a guess.
+        pool = candidates[scores <= min(.16, scores.min() + .03)]
+        if not len(pool) or len(pool) > 1000:
+            return None
+        pool = np.unique(pool, axis=0)
+        points = self._matching_points(sweep, sector_degrees=2)
+        rays = self._free_ray_points(points)
+        coarse, _ = self._surface_score(pool, points, rays)
+        peaks = []
+        limit = coarse.min() + .02
+        for i in coarse.argsort():
+            if coarse[i] > limit:
+                break
+            q = pool[i]
+            if all(self._distinct(q, p, .12, math.radians(8)) for p in peaks):
+                peaks.append(q)
+                if len(peaks) > 16:
+                    return None
+        poses = [self._refine_local(sweep, None, q, position_hint) for q in peaks]
+        if not poses or None in poses:
+            return None
+        aligned = np.array([(p.x, p.y, p.yaw) for p in poses])
+        cost, support = self._surface_score(aligned, points, rays)
+        best = int(cost.argmin())
+        if (cost[best] > .06 or support[best] < .48 or
+                not self._unambiguous(aligned, cost, aligned[best], margin=max(.009, margin),
+                                      distance=.15, angle=math.radians(10))):
+            return None
+        return poses[best]
+
     def match(self, sweep, prior=None, allow_global=True, global_margin=0.010, local_score_limit=0.115,
               odometry_supported=False, search_radius=0.25, angle_radius=math.radians(20), position_hint=None):
         points = self._matching_points(sweep)
@@ -175,7 +262,7 @@ class ScanMatcher:
                 winner = local[index]
                 if (scores[index] <= local_score_limit and inliers[index] >= 0.30 and
                         self._unambiguous(local, ranked, winner, margin=0.015)):
-                    return Pose(float(winner[0]), float(winner[1]), wrap(float(winner[2])), sweep.stamp)
+                    return self._refine_local(sweep, prior, winner)
                 if odometry_supported:
                     # Reuse the same score evaluation for a narrower search
                     # supported by independently measured scan displacement.
@@ -187,7 +274,7 @@ class ScanMatcher:
                         if (scores[nearby][closest] <= max(0.145, local_score_limit) and
                                 inliers[nearby][closest] >= 0.30 and
                                 self._unambiguous(local, ranked, winner, margin=0.015)):
-                            return Pose(float(winner[0]), float(winner[1]), wrap(float(winner[2])), sweep.stamp)
+                            return self._refine_local(sweep, prior, winner)
         if not allow_global:
             return None
         xy = self.global_xy
@@ -214,17 +301,14 @@ class ScanMatcher:
         refined_scores = self._score(refined, points, ray_points)
         if not len(refined_scores) or refined_scores.min() > 0.16:
             return None
-        winner = refined[refined_scores.argmin()]
-        if not self._unambiguous(refined, refined_scores, winner, margin=global_margin):
-            return None
-        return Pose(float(winner[0]), float(winner[1]), wrap(float(winner[2])), sweep.stamp)
+        return self._global_match(sweep, refined, refined_scores, global_margin, position_hint)
 
-    def _unambiguous(self, candidates, scores, winner, margin=0.025):
+    def _unambiguous(self, candidates, scores, winner, margin=0.025, distance=.35, angle=math.radians(25)):
         best = scores.min()
         for i in scores.argsort():
             if scores[i] > best + margin:
                 break
-            if self._distinct(candidates[i], winner):
+            if self._distinct(candidates[i], winner, distance, angle):
                 return False
         return True
 
@@ -244,15 +328,16 @@ class ScanMatcher:
         if len(reference) < 30:
             return None
         normal = np.column_stack((-tangent[:, 1], tangent[:, 0])) / length[valid, None]
-        ref_norm2 = np.einsum('ij,ij->i', reference, reference)
         offset = np.zeros(2)
         heading = 0.0
         for _ in range(5):
             cosine, sine = math.cos(heading), math.sin(heading)
             rotation = np.array([[cosine, -sine], [sine, cosine]])
             transformed = (current @ rotation.T + offset).astype(np.float32)
-            trans_norm2 = np.einsum('ij,ij->i', transformed, transformed)
-            d2 = trans_norm2[:, None] + ref_norm2[None, :] - 2.0 * (transformed @ reference.T)
+            # At most 180 angular bins. Subtract first to avoid subtracting two
+            # nearly equal float32 norms when matching millimetre-scale motion.
+            d2 = ((transformed[:, None, 0] - reference[:, 0]) ** 2 +
+                  (transformed[:, None, 1] - reference[:, 1]) ** 2)
             indices = d2.argmin(axis=1)
             min_d2 = d2[np.arange(len(transformed)), indices]
             valid = min_d2 < 0.25 ** 2
@@ -315,7 +400,8 @@ class ScanMatcher:
                     if (0 < sweep.stamp - last_absolute.stamp <= 12.0 and
                             0 < sweep.stamp - previous_sweep.stamp <= 0.50 and
                             inertial_distance + step_dist <= 2.5 and
-                            self.grid.in_bounds(cell) and self.grid.cells[cell[1], cell[0]] != '#'):
+                            self.grid.in_bounds(cell) and self.position_mask[cell[1], cell[0]] and
+                            self.grid.cells[cell[1], cell[0]] != '#'):
                         return predicted, False
                 elif delta is None and not nav_moving and last_absolute is not None:
                     if (0 < sweep.stamp - last_absolute.stamp <= 12.0 and
@@ -681,10 +767,11 @@ class LiveLocalization:
                         if global_confirmations >= 5:
                             latest = self.lidar.scan()
                             if latest is not None and latest.stamp > candidate.stamp:
-                                previous = self.matcher.match(latest, candidate, allow_global=False)
+                                raw_sweep = latest
+                                sweep = self._without_self_echoes(raw_sweep)
+                                previous = self.matcher.match(sweep, candidate, allow_global=False)
                                 stable_matches = 1 if previous is not None else 0
-                                sweep = latest
-                                stamp = latest.stamp
+                                stamp = sweep.stamp
                             else:
                                 # Re-evaluate the candidate against the next
                                 # fresh rotation, without exposing a seed as a fix.

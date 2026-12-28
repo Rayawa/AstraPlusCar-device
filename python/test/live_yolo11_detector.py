@@ -7,6 +7,7 @@ import time
 import cv2
 
 from patrol_detection import load_detector
+from yolo11_detector import DEFAULT_CONF_THRESHOLD
 
 
 class StillCamera:
@@ -26,7 +27,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--model', default='weights/yolo11n.om')
     parser.add_argument('--image', required=True)
-    parser.add_argument('--conf', type=float, default=0.35)
+    parser.add_argument('--conf', type=float, default=DEFAULT_CONF_THRESHOLD)
     parser.add_argument('--iou', type=float, default=0.45)
     parser.add_argument('--expect-event', action='store_true')
     parser.add_argument('--timeout', type=float, default=20.0)

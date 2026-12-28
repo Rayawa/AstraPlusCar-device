@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from motion_control import Command
 from navigation import NavigationError
+from planning_worker import PlanningFailure
 
 
 class AutonomousTasks:
@@ -241,7 +242,7 @@ class AutonomousTasks:
                     label, message = observation
                     self.detection = {'eventId': uuid4().hex, 'operationId': self.operation['operationId'],
                                       'label': label, 'message': message}
-        except NavigationError as exc:
+        except (NavigationError, PlanningFailure) as exc:
             self._finish('failed', arbiter, str(exc), exc.code)
         except Exception as exc:
             self._finish('failed', arbiter, str(exc), 'navigation_failed')
