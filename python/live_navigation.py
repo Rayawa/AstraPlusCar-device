@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from lidar_localization import LiveLocalization, ScanMatcher
-from navigation import DEFAULT_MAP, MAP_ID, GridMap, Navigator
+from navigation import DEFAULT_MAP, DEFAULT_PATROL_POINTS, MAP_ID, GridMap, Navigator
 from patrol_detection import load_detector
 from planning_worker import PlanningWorker
 from power_monitor import PowerMonitor
@@ -40,12 +40,15 @@ def live_navigator(config_path, lidar, camera, cleanup, report=print):
         except Exception as exc:
             detector = None
             report(f'Patrol model unavailable: {exc}')
-    patrol_points = []
-    for point in config.get('patrol_points', []):
-        xy = (float(point['x']), float(point['y']))
-        if not all(math.isfinite(value) for value in xy):
-            raise ValueError('Patrol point must be finite')
-        patrol_points.append(xy)
+    if 'patrol_points' in config:
+        patrol_points = []
+        for point in config.get('patrol_points', []):
+            xy = (float(point['x']), float(point['y']))
+            if not all(math.isfinite(value) for value in xy):
+                raise ValueError('Patrol point must be finite')
+            patrol_points.append(xy)
+    else:
+        patrol_points = list(DEFAULT_PATROL_POINTS)
     if calibration is None and localization_config is None:
         return Navigator(grid, lambda: None, lambda *_: False, patrol_points=patrol_points,
                          detector=detector, motion_ready=lambda: False)

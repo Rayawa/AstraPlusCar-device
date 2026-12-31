@@ -143,14 +143,18 @@ class PhoneModesHttpTest(unittest.TestCase):
             self.assertEqual(post('/api/v1/autonomy/stop', identity)['state'], 'stopped')
 
             patrol = {'bootId': current['bootId'], 'operationId': 'patrol-http'}
-            armed = post('/api/v1/autonomy/start', {**patrol, 'kind': 'patrol', 'mapId': grid.map_id})
-            self.assertEqual(armed['state'], 'armed')
-            self.assertEqual(armed['goal'], {'x': 5.8, 'y': 2.5})
-            self.assertGreaterEqual(len(armed['path']), 2)
+            started = post('/api/v1/autonomy/start', {**patrol, 'kind': 'patrol', 'mapId': grid.map_id, 'speed': 60})
+            self.assertEqual(started['state'], 'running')
+            self.assertEqual(started['targetSpeed'], 60)
+            self.assertEqual(started['goal'], {'x': 5.8, 'y': 2.5})
+            self.assertGreaterEqual(len(started['path']), 2)
+            self.assertEqual(len(status()['map']['patrolRoute']), 2)
             deadline = time.monotonic() + 3
             event = None
             while time.monotonic() < deadline and event is None:
-                self.assertEqual(post('/api/v1/autonomy/renew', patrol)['state'], 'running')
+                renewed = post('/api/v1/autonomy/renew', {**patrol, 'speed': 75})
+                self.assertEqual(renewed['state'], 'running')
+                self.assertEqual(renewed['targetSpeed'], 75)
                 event = status().get('detection')
                 time.sleep(0.2)
             self.assertIsNotNone(event)

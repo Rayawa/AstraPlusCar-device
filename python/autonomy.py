@@ -67,8 +67,8 @@ class AutonomousTasks:
             self._finish('stopped', arbiter)
 
     def _expire(self, arbiter):
-        # Map navigation has an infinite lease. Voice navigation and patrol
-        # stop when their controlling client stops renewing.
+        # All autonomous tasks (map navigation, voice navigation, patrol) run
+        # persistently until completion, task switch, explicit stop, or fault.
         if self.busy and self.clock() >= self.lease_until:
             self._finish('failed', arbiter, '自动任务连接超时，已停止', 'lease_expired')
 
@@ -95,7 +95,7 @@ class AutonomousTasks:
                 pose = self.navigator.pose()
                 points = ([(pose.x, pose.y)] if pose is not None else []) + list(path)
                 snapshot['path'] = [{'x': round(x, 3), 'y': round(y, 3)} for x, y in points]
-            elif self.operation['kind'] == 'patrol':
+            else:
                 snapshot['path'] = []
             snapshot['phase'] = self.navigator.phase() if hasattr(self.navigator, 'phase') else 'tracking'
             local_path = getattr(self.navigator, 'local_path', [])
@@ -177,47 +177,40 @@ class AutonomousTasks:
                     raise NavigationError(400, 'invalid_goal', 'Goal must be finite')
                 speed = self._speed(data, arbiter.speed)
             else:
-                if 'goal' in data or 'speed' in data:
-                    raise NavigationError(400, 'invalid_patrol', 'Patrol route and speed are vehicle settings')
-                speed = 40
+                if 'goal' in data:
+                    raise NavigationError(400, 'invalid_patrol', 'Patrol route is a vehicle setting')
+                speed = self._speed(data, arbiter.speed)
             self.navigator.prepare(kind, goal)
             arbiter.handle(Command('space', 'autonomy'))
             self.speed = speed
+            arbiter.speed = speed
             self.renew_sequence = -1
-            self.operation = {'operationId': identifier, 'kind': kind,
-                              'state': 'running' if kind == 'navigation' else 'armed'}
+            self.operation = {'operationId': identifier, 'kind': kind, 'state': 'running'}
             if kind == 'navigation':
                 self.operation['goal'] = {'x': round(goal[0], 3), 'y': round(goal[1], 3)}
                 if voice_navigation:
                     self.operation['voiceNavigation'] = True
-                self.lease_until = self.clock() + self.LEASE_SECONDS if voice_navigation else math.inf
-            else:
-                self.lease_until = self.clock() + self.LEASE_SECONDS
+            self.lease_until = math.inf
             self.detection = None
-            if kind == 'navigation':
-                self.tick(arbiter)
+            self.tick(arbiter)
             return self._operation_snapshot()
         if verb != 'renew' or not matches:
             raise NavigationError(409, 'operation_expired', 'No matching automatic task')
         if not self.busy:
             return self._operation_snapshot()
-        if self.operation['kind'] == 'navigation':
-            speed = self._speed(data, self.speed)
-            seq = data.get('seq')
-            if seq is None and self.renew_sequence >= 0:
+        speed = self._speed(data, self.speed)
+        seq = data.get('seq')
+        if seq is None and self.renew_sequence >= 0:
+            return self._operation_snapshot()
+        if seq is not None:
+            if type(seq) is not int or seq < 0:
+                raise NavigationError(400, 'invalid_sequence', 'Invalid navigation update sequence')
+            if seq <= self.renew_sequence:
                 return self._operation_snapshot()
-            if seq is not None:
-                if type(seq) is not int or seq < 0:
-                    raise NavigationError(400, 'invalid_sequence', 'Invalid navigation update sequence')
-                if seq <= self.renew_sequence:
-                    return self._operation_snapshot()
-                self.renew_sequence = seq
-            self.speed = speed
-            self.lease_until = self.clock() + self.LEASE_SECONDS if self.operation.get('voiceNavigation') else math.inf
-        else:
-            if 'speed' in data:
-                raise NavigationError(400, 'invalid_speed', 'Patrol speed is a vehicle setting')
-            self.lease_until = self.clock() + self.LEASE_SECONDS
+            self.renew_sequence = seq
+        self.speed = speed
+        arbiter.speed = speed
+        self.lease_until = math.inf
         self.operation['state'] = 'running'
         self.tick(arbiter)
         return self._operation_snapshot()
@@ -229,15 +222,18 @@ class AutonomousTasks:
         try:
             state, self.moving = self.navigator.step(arbiter, self.speed)
             if self.busy and hasattr(self.navigator, 'on_motion_state'):
-                self.navigator.on_motion_state(self.operation['kind'] == 'navigation', self.moving)
+                self.navigator.on_motion_state(True, self.moving)
             if state == 'arrived':
                 if self.operation['kind'] == 'patrol':
                     self._finish('stopped', arbiter, '巡检完成')
                 else:
                     self._finish('arrived', arbiter)
-            elif self.operation['kind'] == 'patrol':
-                # A detector returns a new observation at most once, or None.
-                observation = self.navigator.detector.poll()
+            elif self.operation['kind'] == 'patrol' and getattr(self.navigator, 'detector', None) is not None:
+                # Person detection is advisory only and must never interrupt motion.
+                try:
+                    observation = self.navigator.detector.poll()
+                except Exception:
+                    observation = None
                 if observation:
                     label, message = observation
                     self.detection = {'eventId': uuid4().hex, 'operationId': self.operation['operationId'],
@@ -254,8 +250,10 @@ class AutonomousTasks:
             obstacles = self.navigator.obstacles() if hasattr(self.navigator, 'obstacles') else []
             if hasattr(self.navigator, 'power_status'):
                 result['power'] = self.navigator.power_status()
+            patrol_points = tuple(getattr(self.navigator, 'patrol_points', ()))
             result['map'] = {'mapId': self.navigator.grid.map_id,
-                             'patrolRouteConfigured': bool(getattr(self.navigator, 'patrol_points', ())),
+                             'patrolRouteConfigured': bool(patrol_points),
+                             'patrolRoute': [{'x': round(x, 3), 'y': round(y, 3)} for x, y in patrol_points],
                              'localizationResetAvailable': getattr(self.navigator, 'reset_localization', None) is not None,
                              'localizationQuality': self.navigator.localization_quality() if hasattr(self.navigator, 'localization_quality') else 'unavailable',
                              'pose': pose.status(self.clock()) if pose else None,

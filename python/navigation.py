@@ -13,6 +13,26 @@ import numpy as np
 MAP_ID = '704sdi-final-v1'
 DEFAULT_MAP = Path(__file__).resolve().parent / 'maps' / (MAP_ID + '.json')
 ACTIVITY_MAP = DEFAULT_MAP.with_name('room_activity.json')
+DEFAULT_PATROL_POINTS = (
+    # 东叶（开阔区与门口）
+    (4.35, 2.85),
+    (5.55, 1.85),
+    (7.55, 1.40),
+    (7.85, 2.25),
+    (5.80, 2.65),
+    # 北叶（电视前厅）
+    (3.95, 3.08),
+    (3.78, 4.10),
+    (4.40, 5.20),
+    (3.72, 5.25),
+    (3.58, 4.10),
+    # 西叶（窗边工位通道，闭合环无往返）
+    (3.45, 3.08),
+    (1.60, 3.00),
+    (1.60, 2.52),
+    (3.00, 2.68),
+    (3.75, 2.92),
+)
 LOCAL_PLANNING_RANGE_M = 5.0
 NEAR_BLOCKAGE_RANGE_M = 1.5
 RADAR_DANGER_MM = 200
@@ -642,6 +662,9 @@ class Navigator:
         self.goals = []
         self.kind = None
         self.destination = None
+        self.patrol_index = 0
+        self.patrol_joining = False
+        self.patrol_skipped = 0
         self.last_motion = None
         self.turning = False
         self.blocked_since = None
@@ -719,6 +742,126 @@ class Navigator:
             raise NavigationError(503, 'scan_unavailable', 'No current obstacle map')
         return grid
 
+    def _reset_leg_tracking(self, pose):
+        now = self.clock()
+        position = (pose.x, pose.y)
+        self.segment_start = position
+        self.last_motion = None
+        self.turning = False
+        self.blocked_since = None
+        self.blocked_regions.clear()
+        self.next_obstacle_inspection = 0.0
+        self.linger_anchor_pos = position
+        self.linger_best_dist = math.dist(position, self.destination)
+        self.linger_since = now
+        self.linger_last_clock = now
+        self.repeated_blocked_replans = 0
+        self.next_replan = 0.0
+        self.arrival_stamp = None
+        self.arrival_samples = 0
+        self.arrival_started = None
+        self.backing_up_from = None
+        self.escape_mode = None
+        self.escape_attempts = 0
+        self.escape_origin = None
+        self.escape_origin_yaw = None
+        self.last_progress_pose = position
+        self.last_progress_yaw = pose.yaw
+        self.last_progress_time = now
+
+    def _patrol_entry(self, start, allowed):
+        """Find the nearest point on the closed patrol loop and the next loop vertex."""
+        points = self.patrol_points
+        count = len(points)
+        if count == 1:
+            return points[0], 0, False
+        best = None
+        for index in range(count):
+            a = points[index]
+            nxt = (index + 1) % count
+            b = points[nxt]
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            seg_sq = dx * dx + dy * dy
+            t = 0.0 if seg_sq <= 1e-9 else max(0.0, min(1.0, ((start[0] - a[0]) * dx + (start[1] - a[1]) * dy) / seg_sq))
+            proj = (round(a[0] + t * dx, 3), round(a[1] + t * dy, 3))
+            if not allowed(self.grid.cell(*proj)) or (self.grid.activity is not None and self.grid.activity.margin(proj) < 0):
+                proj = a if t < 0.5 else b
+                t = 0.0 if proj == a else 1.0
+            dist = math.dist(start, proj)
+            if best is None or dist < best[0]:
+                best = (dist, proj, index, nxt, t)
+        dist, proj, index, nxt, t = best
+        # Already on or very close to the loop edge: continue forward along the loop.
+        if dist <= max(0.30, self.arrival_tolerance + 0.12):
+            target_idx = (nxt + 1) % count if math.dist(start, points[nxt]) <= self.arrival_tolerance + 0.08 else nxt
+            return points[target_idx], target_idx, False
+        # Nearest point is effectively a loop vertex: navigate directly to that vertex.
+        if math.dist(proj, points[index]) <= 0.15:
+            return points[index], index, False
+        if math.dist(proj, points[nxt]) <= 0.15:
+            return points[nxt], nxt, False
+        return proj, nxt, True
+
+    def _next_patrol_target(self):
+        if self.patrol_joining:
+            return self.patrol_points[self.patrol_index], self.patrol_index, False
+        if len(self.patrol_points) > 1:
+            nxt = (self.patrol_index + 1) % len(self.patrol_points)
+            return self.patrol_points[nxt], nxt, False
+        return self.patrol_points[0], 0, False
+
+    def _advance_patrol_leg(self, grid, pose, status_message=None):
+        self.destination, self.patrol_index, self.patrol_joining = self._next_patrol_target()
+        for future in (self.pending_plan, self.proactive_plan):
+            if future is not None:
+                future.cancel()
+        self.pending_plan = self.proactive_plan = None
+        position = (pose.x, pose.y)
+        self._reset_leg_tracking(pose)
+        if status_message:
+            self.status_message = status_message
+        if grid.preferred_segment(position, self.destination) and grid.motion_segment_free(position, self.destination):
+            self.path = [self.destination]
+            self.replan_required = False
+        elif self.planner_executor is not None:
+            self.path = []
+            self.replan_required = True
+        else:
+            try:
+                self.path = self.plan_navigation_route(grid, position, self.destination, pose.yaw, ())
+                self.replan_required = False
+            except NavigationError:
+                self.path = [position]
+                self.replan_required = True
+        self.report(f'Patrol next waypoint: index={self.patrol_index} goal={self.destination} path={self.path}')
+
+    def _maybe_extend_patrol_path(self, grid, position, remaining):
+        """Continuously chain the next patrol leg so the vehicle flows around corners without stopping."""
+        if self.kind != 'patrol' or len(self.patrol_points) <= 1 or len(self.path) != 1:
+            return remaining
+        seg_len = math.dist(self.segment_start, self.destination) if self.segment_start is not None else remaining
+        lookahead = min(0.32, max(self.arrival_tolerance + 0.08, 0.45 * seg_len))
+        if remaining > lookahead:
+            return remaining
+        next_wp, next_idx, next_joining = self._next_patrol_target()
+        if math.dist(self.destination, next_wp) <= 1e-3:
+            return remaining
+        if not grid.motion_segment_free(self.destination, next_wp):
+            return remaining
+        self.path.append(next_wp)
+        self.patrol_index = next_idx
+        self.patrol_joining = next_joining
+        self.patrol_skipped = 0
+        self.destination = next_wp
+        now = self.clock()
+        self.linger_anchor_pos = position
+        self.linger_best_dist = math.dist(position, self.destination)
+        self.linger_since = now
+        self.linger_last_clock = now
+        self.blocked_regions.clear()
+        self.report(f'Patrol chained waypoint: index={self.patrol_index} goal={self.destination}')
+        return math.dist(position, self.destination)
+
     def prepare(self, kind, goal):
         pose = self.pose()
         if pose is None:
@@ -726,47 +869,46 @@ class Navigator:
         if not self.motion_ready():
             raise NavigationError(503, 'navigation_unavailable', 'Navigation map and chassis calibration are required')
         self.kind = kind
-        self.goals = [goal] if kind == 'navigation' else list(self.patrol_points)
-        if not self.goals:
-            raise NavigationError(503, 'patrol_route_unavailable', 'Patrol route has not been configured')
-        if kind == 'patrol' and not self.model_ready():
-            raise NavigationError(503, 'model_unavailable', 'Patrol detector is unavailable')
+        self.patrol_index = 0
+        self.patrol_joining = False
+        self.patrol_skipped = 0
+        if kind == 'navigation':
+            self.goals = [goal]
+        else:
+            if not self.patrol_points:
+                raise NavigationError(503, 'patrol_route_unavailable', 'Patrol route has not been configured')
+            self.goals = list(self.patrol_points)
         grid = self.current_grid()
         start = (pose.x, pose.y)
         if self.grid.activity is not None and self.grid.activity.margin(start) < 0:
             raise NavigationError(409, 'unsafe_position', 'Current position is outside the activity polygon')
-        destination = self.goals[0]
-        defer_plan = kind == 'patrol' and self.planner_executor is not None
         if kind == 'navigation':
+            destination = self.goals[0]
             if self.grid.activity is not None and self.grid.activity.margin(destination) < 0:
                 raise NavigationError(409, 'goal_unreachable', 'Destination is outside the activity polygon')
             self.grid.require_connected(start, destination, pose.yaw)
-            if grid.preferred_segment(start, destination) and grid.motion_segment_free(start, destination):
-                path = [destination]
-            elif self.planner_executor is not None:
-                # Large initial detours must not starve stop and renew requests.
-                defer_plan = True
-                path = []
-            else:
-                try:
-                    path = self.plan_navigation_route(grid, start, destination, pose.yaw, ())
-                except NavigationError:
-                    path = [start]
         else:
-            # Plan only the current leg in the start request. Future legs use
-            # fresh obstacles when the vehicle reaches each preceding waypoint.
             allowed = self.grid.allowed_center if self.grid.center_mask is not None else self.grid.free
-            for index, point in enumerate(self.goals, 1):
+            for index, point in enumerate(self.patrol_points, 1):
                 if (not allowed(self.grid.cell(*point)) or
                         (self.grid.activity is not None and self.grid.activity.margin(point) < 0)):
                     raise NavigationError(409, 'goal_unreachable', f'Patrol waypoint {index} {point} is outside the allowed area')
-            path = [] if defer_plan else self.plan_route(grid, start, destination, pose.yaw)
-        self.segment_start = start
+            destination, self.patrol_index, self.patrol_joining = self._patrol_entry(start, allowed)
+        defer_plan = False
+        if grid.preferred_segment(start, destination) and grid.motion_segment_free(start, destination):
+            path = [destination]
+        elif self.planner_executor is not None:
+            # Large initial detours must not starve stop and renew requests.
+            defer_plan = True
+            path = []
+        else:
+            try:
+                path = self.plan_navigation_route(grid, start, destination, pose.yaw, ())
+            except NavigationError:
+                path = [start]
         self.path = path
-        self.destination = self.goals.pop(0)
-        self.report(f'Navigation planned: start={pose.x:.3f},{pose.y:.3f} goal={self.destination} path={self.path}')
-        self.last_motion = None
-        self.turning = False
+        self.destination = self.goals.pop(0) if kind == 'navigation' else destination
+        self.report(f'Navigation planned: kind={kind} start={pose.x:.3f},{pose.y:.3f} goal={self.destination} path={self.path}')
         if self.pending_plan is not None:
             self.pending_plan.cancel()
             self.pending_plan = None
@@ -774,32 +916,13 @@ class Navigator:
             self.proactive_plan.cancel()
             self.proactive_plan = None
         self.replan_required = defer_plan
-        self.blocked_since = None
-        self.blocked_regions.clear()
-        self.next_obstacle_inspection = 0.0
-        self.linger_anchor_pos = (pose.x, pose.y)
-        self.linger_best_dist = math.dist((pose.x, pose.y), self.destination)
-        self.linger_since = self.clock()
-        self.linger_last_clock = self.linger_since
-        self.repeated_blocked_replans = 0
-        self.next_replan = 0.0
-        self.arrival_stamp = None
-        self.arrival_samples = 0
-        self.arrival_started = None
         self.last_pose = pose
         self.localization_lost_since = None
-        self.status_message = '正在前往目的地' if kind == 'navigation' else ''
-        self.backing_up_from = None
-        self.escape_mode = None
-        self.escape_attempts = 0
-        self.escape_origin = None
-        self.escape_origin_yaw = None
-        self.last_progress_pose = (pose.x, pose.y)
-        self.last_progress_yaw = pose.yaw
-        self.last_progress_time = self.clock()
-        if kind == 'patrol':
+        self._reset_leg_tracking(pose)
+        self.status_message = '巡检中' if kind == 'patrol' else '正在前往目的地'
+        if kind == 'patrol' and self.detector is not None:
             self.detector.reset()
-        self.on_motion_state(kind == 'navigation', False)
+        self.on_motion_state(True, False)
 
     def set_idle(self):
         self.escape_mode = None
@@ -1067,15 +1190,12 @@ class Navigator:
         if self.blocked_since is None:
             self.blocked_since = now
             self.report(f'Navigation waiting: {reason}')
-        # Persistent navigation keeps retrying instead of aborting after 6 s.
-        if self.kind != 'navigation' and now - self.blocked_since >= 6.0:
-            raise NavigationError(409, 'obstacle_or_sensor_unavailable', 'Unable to find a safe route after waiting')
         if speed == 0:
             if self.last_motion is not None:
                 self.stop(arbiter)
             self.status_message = '速度为 0 · 已暂停移动'
             return 'running', False
-        if self.kind == 'navigation' and self.escape_mode is not None:
+        if self.escape_mode is not None:
             return self._run_escape(arbiter, grid, self.last_pose, speed)
         replan_failed = False
         explore_blockage = False
@@ -1092,8 +1212,6 @@ class Navigator:
                 self.next_replan = now + 1.0
                 replan_failed = True
             else:
-                if self.kind != 'navigation' and not grid.motion_segment_free(position, path[0]):
-                    return 'running', False
                 if reason == 'Planned path blocked' and path == self.path:
                     self.repeated_blocked_replans += 1
                 else:
@@ -1117,12 +1235,12 @@ class Navigator:
         live_front_clear = (reason == 'Planned path blocked' and self.last_pose is not None and
                             self.obstacle_clear(self.last_pose, 0, 25))
         readings = self._radar_readings()
-        red = self._radar_red(readings) if self.kind == 'navigation' else set()
+        red = self._radar_red(readings)
         radar_red = bool(red)
         immediate_block = radar_red or self.repeated_blocked_replans >= 2 or ((not live_front_clear) and any(token in reason for token in (
             'Forward clearance', 'Turning clearance', 'Obstacle clearance',
             'No free forward segment', 'Turn requires', 'Planned path blocked', 'Stuck watchdog')))
-        if self.kind == 'navigation' and self.last_pose is not None and not replan_failed and not immediate_block:
+        if self.last_pose is not None and not replan_failed and not immediate_block:
             if now >= self.next_replan and yaw is not None:
                 self.next_replan = now + 0.25
                 if self.planner_executor is not None:
@@ -1155,7 +1273,7 @@ class Navigator:
                         self.report(f'Navigation replanned: position={position} goal={self.destination} path={path}')
                     self.replan_required = False
                     return 'running', False
-        if self.kind == 'navigation' and self.last_pose is not None:
+        if self.last_pose is not None:
             if radar_red:
                 curve = self._red_forward_curve(arbiter, grid, self.last_pose, speed, readings, red)
                 if curve is not None:
@@ -1187,7 +1305,7 @@ class Navigator:
                 return 'running', False
         if self.last_motion is not None:
             self.stop(arbiter)
-        if now >= self.next_replan and yaw is not None and (grid.footprint_clear(position, yaw) or self.kind == 'navigation'):
+        if now >= self.next_replan and yaw is not None:
             self.next_replan = now + 0.25
             if self.planner_executor is not None:
                 self.pending_plan = self.planner_executor.submit(self._route_planner(), grid, position, self.destination, yaw, *self._route_preference())
@@ -1243,7 +1361,7 @@ class Navigator:
         return False
 
     def _check_proactive_replan(self, grid, position, yaw):
-        if self.kind != 'navigation' or self.planner_executor is None:
+        if self.planner_executor is None:
             return
         if self.proactive_plan is not None:
             if not self.proactive_plan.done():
@@ -1270,10 +1388,10 @@ class Navigator:
             self.plan_navigation_route, grid, position, self.destination, yaw, tuple(self.path))
 
     def _route_planner(self):
-        return self.plan_navigation_route if self.kind == 'navigation' else self.plan_route
+        return self.plan_navigation_route
 
     def _route_preference(self):
-        return (tuple(self.path),) if self.kind == 'navigation' else ()
+        return (tuple(self.path),)
 
     @staticmethod
     def plan_navigation_route(grid, start, destination, yaw, preferred):
@@ -1325,8 +1443,6 @@ class Navigator:
     def _note_blocked_route(self, grid, position):
         # Only actual mapped temporary obstacles can establish an obstructed
         # route. Count repeated failed local plans, not control loop iterations.
-        if self.kind != 'navigation':
-            return False
         if self.observed_obstacles is not None:
             points = np.asarray(self.observed_obstacles()).reshape(-1, 2)
         else:
@@ -1357,7 +1473,7 @@ class Navigator:
         self.linger_last_clock = now
 
     def _update_linger_watchdog(self, grid, pose, speed):
-        if self.kind != 'navigation' or speed == 0 or pose is None:
+        if speed == 0 or pose is None:
             return False
         now = self.clock()
         position = (pose.x, pose.y)
@@ -1394,12 +1510,25 @@ class Navigator:
         return grid.smooth_path(start, grid.plan(start, destination, yaw))
 
     def step(self, arbiter, speed):
+        try:
+            return self._step_motion(arbiter, speed)
+        except NavigationError as exc:
+            if (self.kind == 'patrol' and exc.code in ('path_blocked', 'navigation_stuck') and
+                    len(self.patrol_points) > 1 and self.patrol_skipped + 1 < len(self.patrol_points)):
+                pose = self.pose()
+                if pose is not None:
+                    self.stop(arbiter)
+                    self.patrol_skipped += 1
+                    grid = self.current_grid()
+                    self._advance_patrol_leg(grid, pose, '当前巡检点受阻，已切往下一巡检点')
+                    return 'running', False
+            raise
+
+    def _step_motion(self, arbiter, speed):
         pose = self.pose()
         speed = speed * self.power_scale()
         if not self.motion_ready():
             raise NavigationError(503, 'navigation_unavailable', 'Navigation calibration unavailable')
-        if self.kind == 'patrol' and not self.model_ready():
-            raise NavigationError(503, 'model_unavailable', 'Patrol detector lost')
         grid = None
         if pose is not None:
             try:
@@ -1416,22 +1545,16 @@ class Navigator:
                 self.report('Navigation paused: localization or scan unavailable')
             self.status_message = '定位恢复中'
             self._pause_linger_timer()
-            if self.kind != 'navigation' and self.clock() - self.localization_lost_since >= 5.0:
-                raise NavigationError(503, 'localization_unavailable', 'Localization recovery timed out')
             return 'running', False
         position = (pose.x, pose.y)
         if self.localization_lost_since is not None:
             previous = self.last_pose
             yaw_change = (pose.yaw - previous.yaw + math.pi) % (2 * math.pi) - math.pi
             translation = math.dist(position, (previous.x, previous.y))
-            if self.kind != 'navigation':
-                if (self.clock() - self.localization_lost_since >= 5.0 or
-                        translation > 0.25 or abs(yaw_change) > math.radians(35)):
-                    raise NavigationError(503, 'localization_unavailable', 'Recovered pose differs from last reliable position')
-            elif translation > 0.65 or abs(yaw_change) > math.radians(65):
+            if translation > 0.65 or abs(yaw_change) > math.radians(65):
                 self.status_message = '定位恢复中'
                 return 'running', False
-            elif not self.grid.free(self.grid.cell(*position)):
+            if not self.grid.free(self.grid.cell(*position)):
                 if self._nearest_free_position(position) is None:
                     self.status_message = '定位恢复中'
                     return 'running', False
@@ -1444,17 +1567,17 @@ class Navigator:
             self.report(f'Navigation localization recovered: position={position}')
             # Reuse a still-safe segment after a small continuous recovery so
             # brief scan hiccups do not cause unnecessary stop-and-replan jerks.
-            reuse_ok = (self.kind == 'navigation' and bool(self.path) and
+            reuse_ok = (bool(self.path) and
                         translation <= 0.35 and abs(yaw_change) <= math.radians(25) and
                         grid.motion_segment_free(position, self.path[0]))
             if (self.pending_plan is not None or not reuse_ok) and (
                     self.pending_plan is not None or not self.path or
-                    translation > (0.35 if self.kind == 'navigation' else 0.08) or
-                    abs(yaw_change) > math.radians(25 if self.kind == 'navigation' else 10) or
+                    translation > 0.35 or
+                    abs(yaw_change) > math.radians(25) or
                     not grid.motion_segment_free(position, self.path[0])):
                 self.replan_required = True
                 return self.wait_for_route(arbiter, grid, position, 'Replanning after localization recovery', speed=speed)
-        elif self.kind == 'navigation' and self.last_pose is not None:
+        elif self.last_pose is not None:
             previous = self.last_pose
             yaw_change = (pose.yaw - previous.yaw + math.pi) % (2 * math.pi) - math.pi
             translation = math.dist(position, (previous.x, previous.y))
@@ -1467,16 +1590,15 @@ class Navigator:
         if self.pending_plan is not None or self.replan_required:
             return self.wait_for_route(arbiter, grid, position, 'Replanning', speed=speed)
         if not self.grid.free(self.grid.cell(*position)):
-            recovery = self._nearest_free_position(position) if self.kind == 'navigation' else None
+            recovery = self._nearest_free_position(position)
             if recovery is None:
                 raise NavigationError(409, 'unsafe_position', 'Current position is outside the permitted region')
             # Allow brief gentle recovery back into the permitted area.
             self.path = [recovery] + [p for p in self.path if p != recovery]
             self.segment_start = position
             self.status_message = '正在返回安全区域'
-        elif self.kind != 'navigation' and not grid.footprint_clear(position, pose.yaw):
-            return self.wait_for_route(arbiter, grid, position, 'Obstacle clearance at current position', speed=speed)
         remaining = math.dist(position, self.destination)
+        remaining = self._maybe_extend_patrol_path(grid, position, remaining)
         if remaining <= self.arrival_tolerance or (self.arrival_samples and remaining <= self.arrival_tolerance + 0.03):
             if self.last_motion is not None:
                 self.stop(arbiter)
@@ -1487,23 +1609,26 @@ class Navigator:
                 self.arrival_stamp = pose.stamp
             if self.arrival_samples < 3 or self.clock() - self.arrival_started < 0.25:
                 return 'running', False
-            if not self.goals:
+            if self.kind == 'patrol':
+                self.patrol_skipped = 0
+                self._advance_patrol_leg(grid, pose, '巡检中')
+                if self.replan_required:
+                    return self.wait_for_route(arbiter, grid, position, 'Planning next patrol waypoint', speed=speed)
+                remaining = math.dist(position, self.destination)
+            elif not self.goals:
                 self.stop(arbiter)
                 self.status_message = '已到达目的地'
                 self.report(f'Navigation arrived: position={position} goal={self.destination}')
                 return 'arrived', False
-            self.destination = self.goals.pop(0)
-            if self.planner_executor is not None:
-                self.path = []
-                self.next_replan = 0.0
-                self.blocked_since = None
-                self.arrival_samples = 0
-                self.arrival_stamp = self.arrival_started = None
-                self.replan_required = True
-                return self.wait_for_route(arbiter, grid, position, 'Planning next patrol waypoint', speed=speed)
-            self.path = self.plan_route(grid, position, self.destination, pose.yaw)
-            self.segment_start = position
-            remaining = math.dist(position, self.destination)
+            else:
+                self.destination = self.goals.pop(0)
+                self._reset_leg_tracking(pose)
+                if self.planner_executor is not None:
+                    self.path = []
+                    self.replan_required = True
+                    return self.wait_for_route(arbiter, grid, position, 'Planning next waypoint', speed=speed)
+                self.path = self.plan_navigation_route(grid, position, self.destination, pose.yaw, ())
+                remaining = math.dist(position, self.destination)
         self.arrival_samples = 0
         self.arrival_stamp = None
         self.arrival_started = None
@@ -1520,48 +1645,46 @@ class Navigator:
         lingering_warning = self._update_linger_watchdog(grid, pose, speed)
         if lingering_warning:
             self.status_message = '局部受阻，正在持续尝试绕行脱困'
-        if self.kind == 'navigation' and self.escape_mode is not None:
+        if self.escape_mode is not None:
             result = self._run_escape(arbiter, grid, pose, speed)
             if lingering_warning:
                 self.status_message = '局部受阻，正在持续尝试绕行脱困'
             return result
-        if (self.kind == 'navigation' and len(self.path) == 1 and
+        if (len(self.path) == 1 and
                 grid.cell(*self.path[0]) != grid.cell(*self.destination) and
                 math.dist(position, self.path[0]) <= max(0.09, self.arrival_tolerance)):
             result = self.wait_for_route(arbiter, grid, position, 'Exploration frontier reached', speed=speed)
             if lingering_warning:
                 self.status_message = '局部受阻，正在持续尝试绕行脱困'
             return result
-        if self.kind == 'navigation':
-            yaw_delta = (abs((pose.yaw - self.last_progress_yaw + math.pi) % (2 * math.pi) - math.pi)
-                         if self.last_progress_yaw is not None else 0.0)
-            if self.last_progress_pose is None:
-                self.last_progress_pose = position
-                self.last_progress_yaw = pose.yaw
-                self.last_progress_time = self.clock()
-            elif (math.dist(position, self.last_progress_pose) >= 0.08 or
-                  (self.turning and yaw_delta >= math.radians(10))):
-                self.last_progress_pose = position
-                self.last_progress_yaw = pose.yaw
-                self.last_progress_time = self.clock()
-                self.escape_attempts = 0
-                self.repeated_blocked_replans = 0
-            elif (self.pending_plan is None and self.last_motion is not None and
-                  self.clock() - self.last_progress_time >= 3.0 and
-                  remaining > self.arrival_tolerance + 0.05):
-                self.last_progress_time = self.clock()
-                result = self.wait_for_route(arbiter, grid, position, 'Stuck watchdog', speed=speed)
-                if lingering_warning:
-                    self.status_message = '局部受阻，正在持续尝试绕行脱困'
-                return result
+        yaw_delta = (abs((pose.yaw - self.last_progress_yaw + math.pi) % (2 * math.pi) - math.pi)
+                     if self.last_progress_yaw is not None else 0.0)
+        if self.last_progress_pose is None:
+            self.last_progress_pose = position
+            self.last_progress_yaw = pose.yaw
+            self.last_progress_time = self.clock()
+        elif (math.dist(position, self.last_progress_pose) >= 0.08 or
+              (self.turning and yaw_delta >= math.radians(10))):
+            self.last_progress_pose = position
+            self.last_progress_yaw = pose.yaw
+            self.last_progress_time = self.clock()
+            self.escape_attempts = 0
+            self.repeated_blocked_replans = 0
+        elif (self.pending_plan is None and self.last_motion is not None and
+              self.clock() - self.last_progress_time >= 3.0 and
+              remaining > self.arrival_tolerance + 0.05):
+            self.last_progress_time = self.clock()
+            result = self.wait_for_route(arbiter, grid, position, 'Stuck watchdog', speed=speed)
+            if lingering_warning:
+                self.status_message = '局部受阻，正在持续尝试绕行脱困'
+            return result
         readings = self._radar_readings()
-        if self.kind == 'navigation':
-            red = self._radar_red(readings)
-            if red:
-                curve = self._red_forward_curve(arbiter, grid, pose, speed, readings, red)
-                if curve is not None:
-                    return curve
-                return self.wait_for_route(arbiter, grid, position, 'Radar red obstacle clearance', speed=speed)
+        red = self._radar_red(readings)
+        if red:
+            curve = self._red_forward_curve(arbiter, grid, pose, speed, readings, red)
+            if curve is not None:
+                return curve
+            return self.wait_for_route(arbiter, grid, position, 'Radar red obstacle clearance', speed=speed)
         self._check_proactive_replan(grid, position, pose.yaw)
         while len(self.path) > 1:
             waypoint = self.path[0]
@@ -1589,36 +1712,31 @@ class Navigator:
             self.path.pop(0)
             self.segment_start = position
             self.turning = False
-        if self.kind == 'navigation':
-            seg_dist = math.dist(position, self.path[0])
-            near_end = self.path[0]
-            if seg_dist > 0.28:
-                ratio = 0.28 / seg_dist
-                near_end = (position[0] + ratio * (self.path[0][0] - position[0]),
-                            position[1] + ratio * (self.path[0][1] - position[1]))
-            if not grid.motion_segment_free(position, near_end):
-                can_exit_halo = False
-                if not grid.footprint_clear(position, pose.yaw):
-                    heading_bearing = (math.atan2(near_end[1] - pose.y, near_end[0] - pose.x) - pose.yaw + math.pi) % (2 * math.pi) - math.pi
-                    cell_end = grid.cell(*near_end)
-                    center_ok = (grid._segment_free(position, near_end, grid.allowed_center)
-                                 if grid.footprint is not None else
-                                 (grid.in_bounds(cell_end) and grid.cells[cell_end[1], cell_end[0]] != '#'))
-                    can_exit_halo = (
-                        center_ok and
-                        self._nearest_obstacle_distance(grid, near_end) > self._nearest_obstacle_distance(grid, position) + 0.005 and
-                        self.obstacle_clear(pose, heading_bearing, 25)
-                    )
-                if not can_exit_halo:
-                    result = self.wait_for_route(arbiter, grid, position, 'Planned path blocked', speed=speed)
-                    if lingering_warning:
-                        self.status_message = '局部受阻，正在持续尝试绕行脱困'
-                    return result
-        elif not grid.motion_segment_free(position, self.path[0]):
-            return self.wait_for_route(arbiter, grid, position, 'Planned path blocked', speed=speed)
+        seg_dist = math.dist(position, self.path[0])
+        near_end = self.path[0]
+        if seg_dist > 0.28:
+            ratio = 0.28 / seg_dist
+            near_end = (position[0] + ratio * (self.path[0][0] - position[0]),
+                        position[1] + ratio * (self.path[0][1] - position[1]))
+        if not grid.motion_segment_free(position, near_end):
+            can_exit_halo = False
+            if not grid.footprint_clear(position, pose.yaw):
+                heading_bearing = (math.atan2(near_end[1] - pose.y, near_end[0] - pose.x) - pose.yaw + math.pi) % (2 * math.pi) - math.pi
+                cell_end = grid.cell(*near_end)
+                center_ok = (grid._segment_free(position, near_end, grid.allowed_center)
+                             if grid.footprint is not None else
+                             (grid.in_bounds(cell_end) and grid.cells[cell_end[1], cell_end[0]] != '#'))
+                can_exit_halo = (
+                    center_ok and
+                    self._nearest_obstacle_distance(grid, near_end) > self._nearest_obstacle_distance(grid, position) + 0.005 and
+                    self.obstacle_clear(pose, heading_bearing, 25)
+                )
+            if not can_exit_halo:
+                result = self.wait_for_route(arbiter, grid, position, 'Planned path blocked', speed=speed)
+                if lingering_warning:
+                    self.status_message = '局部受阻，正在持续尝试绕行脱困'
+                return result
         goal = self.path[0]
-        if self.kind != 'navigation' and not grid.motion_segment_free(position, goal):
-            return self.wait_for_route(arbiter, grid, position, 'Planned segment blocked', speed=speed)
         dx, dy = goal[0] - pose.x, goal[1] - pose.y
         segment_dx, segment_dy = goal[0] - self.segment_start[0], goal[1] - self.segment_start[1]
         segment_length = math.hypot(segment_dx, segment_dy)
@@ -1642,15 +1760,14 @@ class Navigator:
                 target_heading = heading
                 break
         else:
-            if self.kind != 'navigation' or not self.obstacle_clear(pose, 0, 35):
+            if not self.obstacle_clear(pose, 0, 35):
                 return self.wait_for_route(arbiter, grid, position, 'No free forward segment near waypoint', speed=speed)
         bearing = (target_heading - pose.yaw + math.pi) % (2 * math.pi) - math.pi
         heading_limit = math.radians((8 if self.turning else 20) if tight else (12 if self.turning else 28))
         forward = (pose.x + lookahead * math.cos(pose.yaw), pose.y + lookahead * math.sin(pose.yaw))
         forward_clear = grid.motion_segment_free(position, forward)
         if abs(bearing) > heading_limit or (not forward_clear and abs(bearing) > math.radians(1)):
-            if ((self.kind != 'navigation' and grid.footprint is not None and not grid.free(cell)) or
-                    not self.rotation_clear(pose, speed)):
+            if not self.rotation_clear(pose, speed):
                 return self.wait_for_route(arbiter, grid, position, 'Turning clearance unavailable', speed=speed)
             self.turning = True
             max_turn = max(0.28, 0.42 * speed / 100)
@@ -1661,8 +1778,6 @@ class Navigator:
             self.turning = False
             # Follow the car's forward axis boldly; live lidar clearance stops
             # immediately if an obstacle enters the actual collision corridor.
-            if self.kind != 'navigation' and not forward_clear:
-                return self.wait_for_route(arbiter, grid, position, 'Forward segment blocked', speed=speed)
             cruise = self.max_speed * speed / 100
             distance_to_turn = math.hypot(dx, dy)
             if len(self.path) == 1:
@@ -1697,7 +1812,7 @@ class Navigator:
         if lingering_warning:
             self.status_message = '局部受阻，正在持续尝试绕行脱困'
         elif self.proactive_plan is None:
-            self.status_message = '正在前往目的地'
+            self.status_message = '巡检中' if self.kind == 'patrol' else '正在前往目的地'
         if action != self.last_motion:
             if (self.last_motion is None or abs(action.speed - self.last_motion.speed) >= 5 or
                     (action.speed == 0) != (self.last_motion.speed == 0)):

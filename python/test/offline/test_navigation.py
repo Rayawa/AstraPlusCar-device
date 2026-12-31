@@ -569,7 +569,7 @@ class NavigationTest(unittest.TestCase):
         self.assertIn('obstacles', status['map'])
         self.assertLess(math.dist((self.chassis.pose().x, self.chassis.pose().y), (7, 2)), 0.04)
 
-    def test_pause_resume_and_patrol_expired_lease_never_reactivates(self):
+    def test_pause_resume_and_persistent_patrol_with_speed_control(self):
         self.start(speed=0)
         self.advance(0.8, speed=0, renew=False)
         self.assertFalse(self.phone.status()['moving'])
@@ -583,55 +583,106 @@ class NavigationTest(unittest.TestCase):
         self.assertEqual(self.chassis.velocity, (0, 0, 0))
         with self.assertRaises(NavigationError):
             self.start()
-        # Patrol keeps its 1.2 s WLAN lease expiry watchdog.
-        self.request('start', 'patrol-exp', kind='patrol', mapId=self.grid.map_id)
-        self.advance(0.2, identifier='patrol-exp')
-        self.advance(2, identifier='patrol-exp', renew=False)
-        self.assertEqual(self.phone.status()['autonomy']['state'], 'failed')
+        # Patrol also runs persistently across WLAN drops and obeys slider speed.
+        started = self.request('start', 'patrol-persist', kind='patrol', mapId=self.grid.map_id, speed=0)
+        self.assertEqual(started['state'], 'running')
+        self.assertEqual(started['targetSpeed'], 0)
+        self.advance(0.4, identifier='patrol-persist', renew=False)
+        self.assertFalse(self.phone.status()['moving'])
+        self.request('renew', 'patrol-persist', speed=80, seq=1)
+        self.advance(2, identifier='patrol-persist', renew=False)
+        self.assertEqual(self.phone.status()['autonomy']['state'], 'running')
+        self.assertEqual(self.phone.status()['autonomy']['targetSpeed'], 80)
+        self.assertTrue(self.phone.status()['moving'])
+        stopped = self.request('stop', 'patrol-persist')
+        self.assertEqual(stopped['state'], 'stopped')
         self.assertEqual(self.chassis.velocity, (0, 0, 0))
-        self.assertEqual(self.request('renew', 'patrol-exp')['state'], 'failed')
 
-    def test_patrol_plans_first_leg_and_rechecks_later_waypoint(self):
+    def test_patrol_loops_continuously_and_skips_persistently_blocked_waypoint(self):
         first, second = self.navigator.patrol_points
-        self.chassis.set_obstacles([second])
-        armed = self.request('start', 'patrol-blocked', kind='patrol', mapId=self.grid.map_id)
-        self.assertEqual(armed['goal'], {'x': first[0], 'y': first[1]})
-        self.advance(15, identifier='patrol-blocked')
-        result = self.phone.status()
-        self.assertEqual(result['autonomy']['code'], 'goal_unreachable')
-        self.assertEqual(result['autonomy']['state'], 'failed')
-        self.assertFalse(result['moving'])
+        started = self.request('start', 'patrol-loop', kind='patrol', mapId=self.grid.map_id, speed=100)
+        self.assertEqual(started['state'], 'running')
+        # Vehicle at (5.5, 2.5) is already near edge first->second, so it heads forward to second, then loops.
+        self.assertEqual(started['goal'], {'x': second[0], 'y': second[1]})
+        self.advance(8, identifier='patrol-loop', renew=False)
+        self.assertEqual(self.phone.status()['autonomy']['state'], 'running')
+        self.assertEqual(self.phone.status()['autonomy']['goal'], {'x': first[0], 'y': first[1]})
+        self.advance(8, identifier='patrol-loop', renew=False)
+        self.assertEqual(self.phone.status()['autonomy']['state'], 'running')
+        self.assertEqual(self.phone.status()['autonomy']['goal'], {'x': second[0], 'y': second[1]})
+        # If the next waypoint is blocked for >30 s, patrol skips to the following waypoint.
+        self.chassis.set_obstacles([(second[0] + dx, second[1] + dy)
+                                    for dx in (-0.1, 0.0, 0.1) for dy in (-0.1, 0.0, 0.1)])
+        self.advance(32, identifier='patrol-loop', renew=False)
+        self.assertEqual(self.phone.status()['autonomy']['state'], 'running')
+        self.assertEqual(self.phone.status()['autonomy']['goal'], {'x': first[0], 'y': first[1]})
 
-    def test_patrol_lease_is_renewed_while_first_leg_plans(self):
+    def test_patrol_runs_persistently_while_first_leg_plans_in_background(self):
         first = self.navigator.patrol_points[0]
+        self.chassis.set_obstacles([(5.65, 2.5)])
         future = Future()
         self.navigator.planner_executor = Mock()
         self.navigator.planner_executor.submit.return_value = future
-        armed = self.request('start', 'patrol-planning', kind='patrol', mapId=self.grid.map_id)
-        self.assertEqual(armed['state'], 'armed')
-        self.assertEqual(armed['path'], [])
-        self.advance(1.6, identifier='patrol-planning')
+        started = self.request('start', 'patrol-planning', kind='patrol', mapId=self.grid.map_id, speed=80)
+        self.assertEqual(started['state'], 'running')
+        self.assertEqual(started['path'], [])
+        self.advance(1.6, identifier='patrol-planning', renew=False)
         self.assertEqual(self.phone.status()['autonomy']['state'], 'running')
         self.assertFalse(self.phone.status()['moving'])
         self.navigator.planner_executor.submit.assert_called_once()
+        self.chassis.set_obstacles([])
         future.set_result([first])
-        self.advance(.2, identifier='patrol-planning')
+        self.advance(.2, identifier='patrol-planning', renew=False)
         self.assertTrue(self.phone.status()['moving'])
 
-    def test_voice_navigation_lease_stops_and_cannot_restart(self):
+    def test_voice_navigation_is_persistent_and_respects_explicit_stop(self):
         result = self.request('start', 'voice', kind='navigation', mapId=self.grid.map_id,
                               goal={'x': 7.0, 'y': 2.0}, speed=100, voiceNavigation=True)
         self.assertTrue(result['voiceNavigation'])
         self.assertTrue(self.phone.status()['voiceNavigationLease'])
-        self.advance(.6, identifier='voice')
+        self.advance(.6, identifier='voice', renew=False)
         self.advance(2, identifier='voice', renew=False)
         status = self.phone.status()
-        self.assertEqual(status['autonomy']['code'], 'lease_expired')
-        self.assertFalse(status['moving'])
-        self.assertEqual(self.request('renew', 'voice')['state'], 'failed')
+        self.assertEqual(status['autonomy']['state'], 'running')
+        self.assertTrue(status['moving'])
+        stopped = self.request('stop', 'voice')
+        self.assertEqual(stopped['state'], 'stopped')
+        self.assertFalse(self.phone.status()['moving'])
         with self.assertRaises(NavigationError):
             self.request('start', 'voice', kind='navigation', mapId=self.grid.map_id,
                          goal={'x': 7.0, 'y': 2.0}, voiceNavigation=True)
+
+    def test_default_patrol_route_is_valid_and_connected_on_activity_map(self):
+        from navigation import DEFAULT_PATROL_POINTS
+        grid = GridMap.load_theoretical(clearance=0.195, footprint=(0.155, 0.12))
+        for point in DEFAULT_PATROL_POINTS:
+            self.assertTrue(grid.free(grid.cell(*point)), f'Default patrol point blocked: {point}')
+            self.assertGreaterEqual(grid.activity.margin(point), 0.25)
+        for index, start in enumerate(DEFAULT_PATROL_POINTS):
+            goal = DEFAULT_PATROL_POINTS[(index + 1) % len(DEFAULT_PATROL_POINTS)]
+            self.assertTrue(grid.preferred_segment(start, goal), f'Leg {index} not preferred: {start}->{goal}')
+            self.assertTrue(grid.motion_segment_free(start, goal), f'Leg {index} not clear: {start}->{goal}')
+        # From an off-route pose (home), patrol navigates to the nearest loop entry and follows forward smoothly.
+        now = [100.0]
+        clock = lambda: now[0]
+        chassis = SimulatedChassis(grid, initial=(3.72, 0.72, math.pi / 2), clock=clock)
+        nav = Navigator(grid, chassis.pose, chassis.obstacle_clear, clock=clock, max_speed_mm_s=200,
+                        patrol_points=DEFAULT_PATROL_POINTS, dynamic_map=chassis.obstacle_map, arrival_tolerance_m=0.12)
+        arbiter = MotionArbiter(chassis, lambda: None, clock=clock)
+        nav.prepare('patrol', None)
+        self.assertTrue(nav.patrol_joining)
+        visited = []
+        for _ in range(5000):
+            now[0] += 0.05
+            nav.step(arbiter, 80)
+            vel, direction, _ = chassis.velocity
+            if vel > 0:
+                self.assertEqual(direction, 90)
+            if not visited or visited[-1] != nav.patrol_index:
+                visited.append(nav.patrol_index)
+            if len(visited) >= len(DEFAULT_PATROL_POINTS) + 1:
+                break
+        self.assertGreaterEqual(len(visited), len(DEFAULT_PATROL_POINTS) + 1)
 
     def test_stop_before_start_queued_and_manual_exclusion(self):
         start, stop = Future(), Future()
@@ -748,7 +799,7 @@ class NavigationTest(unittest.TestCase):
         self.advance(15)
         self.assertEqual(self.phone.status()['autonomy']['state'], 'arrived')
 
-    def test_pose_loss_and_model_loss_stop(self):
+    def test_pose_loss_and_model_loss_never_stop_patrol_motion(self):
         self.start()
         self.advance(0.25)
         self.navigator.pose_source = lambda: None
@@ -759,39 +810,48 @@ class NavigationTest(unittest.TestCase):
         self.advance(0.2)
         self.assertTrue(self.phone.autonomy.busy)
         self.request('stop')
-        self.request('start', 'patrol', kind='patrol', mapId=self.grid.map_id)
-        self.advance(0.6, identifier='patrol')
+        self.request('start', 'patrol', kind='patrol', mapId=self.grid.map_id, speed=80)
+        self.advance(0.6, identifier='patrol', renew=False)
         status = self.phone.status()
         self.assertEqual(status['detection']['operationId'], 'patrol')
         event = status['detection']['eventId']
-        self.advance(0.1, identifier='patrol')
+        self.advance(0.1, identifier='patrol', renew=False)
         self.assertEqual(self.phone.status()['detection']['eventId'], event)
+        # Losing detector readiness does not interrupt patrol movement.
         self.detector.ready = lambda: False
         self.phone.tick(self.arbiter)
-        self.assertEqual(self.phone.status()['autonomy']['state'], 'failed')
-        self.assertEqual(self.chassis.velocity, (0, 0, 0))
+        self.assertEqual(self.phone.status()['autonomy']['state'], 'running')
+        self.assertTrue(self.phone.status()['moving'])
+        self.request('stop', 'patrol')
+        # Patrol can also start with no detector configured at all.
+        self.navigator.detector = None
+        started = self.request('start', 'patrol-no-model', kind='patrol', mapId=self.grid.map_id, speed=60)
+        self.assertEqual(started['state'], 'running')
+        self.advance(0.2, identifier='patrol-no-model', renew=False)
+        self.assertTrue(self.phone.status()['moving'])
 
-    def test_localization_recovery_is_bounded_for_patrol_and_persistent_for_navigation(self):
+    def test_localization_recovery_is_unified_for_navigation_and_patrol(self):
         self.start()
         self.advance(0.25)
         self.navigator.pose_source = lambda: None
         self.phone.tick(self.arbiter)
         self.assertEqual(self.chassis.velocity, (0, 0, 0))
         self.advance(0.5, renew=False)
-        # For persistent navigation, recovering at a valid pose triggers replan and resumes.
+        # Recovering at a valid pose triggers replan and resumes.
         self.navigator.pose_source = lambda: Pose(6.2, 2.2, 0, self.clock())
         self.phone.tick(self.arbiter)
         self.assertEqual(self.phone.status()['autonomy']['state'], 'running')
         self.request('stop')
-        # For patrol, a discontinuous jump still aborts immediately.
-        self.request('start', 'patrol-jump', kind='patrol', mapId=self.grid.map_id)
-        self.advance(0.2, identifier='patrol-jump')
+        # Patrol uses the exact same localization recovery and jump-rejection policy.
+        self.request('start', 'patrol-jump', kind='patrol', mapId=self.grid.map_id, speed=60)
+        self.advance(0.2, identifier='patrol-jump', renew=False)
         self.navigator.pose_source = lambda: None
         self.phone.tick(self.arbiter)
-        self.advance(0.5, identifier='patrol-jump')
+        self.advance(0.5, identifier='patrol-jump', renew=False)
+        # A discontinuous jump holds safely waiting for localization recovery instead of aborting.
         self.navigator.pose_source = lambda: Pose(7.0, 2.0, 0, self.clock())
         self.phone.tick(self.arbiter)
-        self.assertEqual(self.phone.status()['autonomy']['code'], 'localization_unavailable')
+        self.assertEqual(self.phone.status()['autonomy']['state'], 'running')
         self.assertEqual(self.chassis.velocity, (0, 0, 0))
 
     def test_background_replan_keeps_lease_and_chassis_stopped(self):

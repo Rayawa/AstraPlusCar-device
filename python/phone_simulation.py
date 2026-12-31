@@ -9,16 +9,13 @@ import numpy as np
 
 from camera_tasks import SnapshotWriter
 from motion_control import CommandInbox, MotionArbiter
-from navigation import GridMap, Navigator, Pose
+from navigation import DEFAULT_PATROL_POINTS, GridMap, Navigator, Pose
 from phone_mode import PhoneControl, PhoneService
 from src.actions import Stop
 
 
-# Representative points inside the surveyed activity polygon, sequenced only for simulation.
-SIMULATED_PATROL_POINTS = (
-    (6.4, 2.2), (7.55, 0.75), (3.95, 0.7), (0.65, 1.5), (1.45, 2.0), (2.6, 2.8),
-    (3.9, 3.9), (2.6, 4.2), (4.3, 5.2), (2.3, 5.0), (1.7, 5.85),
-)
+# Default patrol loop inside the surveyed activity polygon.
+SIMULATED_PATROL_POINTS = DEFAULT_PATROL_POINTS
 
 
 class SimulatedChassis:
